@@ -23,8 +23,8 @@ const SAVE_GAP = 20;                  // 초 — 너무 자주 올리지 않게
 // 유료 재화 지갑 — 결정(crystal) · 특수 호박(sp_amber)은 PC 세이브가 아니라 계정에 보관 (세이브를 고쳐도 늘지 않음)
 // 상품 → 지급량 (게임 iap.PACKS 와 같게 유지)
 const PACKS = {
-  crystal_3: { crystal: 30 }, crystal_11: { crystal: 110 }, crystal_35: { crystal: 350 }, crystal_120: { crystal: 1200 }, crystal_390: { crystal: 3900 },   // 11/23 지급량 10배 (가격 그대로)
-  starter_pack: { crystal: 200, once: true },
+  crystal_3: { crystal: 6 }, crystal_11: { crystal: 22 }, crystal_35: { crystal: 70 }, crystal_120: { crystal: 240 }, crystal_390: { crystal: 780 },   // 12/02 결정 값 5배 (지급량 1/5 · 가격 그대로)
+  starter_pack: { crystal: 40, once: true },
   sp_amber_3: { sp_amber: 30 }, sp_amber_11: { sp_amber: 110 }, sp_amber_36: { sp_amber: 360 },   // 11/25 지급량 10배 (가격 그대로)
   enh_stone_5: { enh_stone: 50 }, enh_stone_16: { enh_stone: 160 }, enh_stone_55: { enh_stone: 550 },   // 지급량 10배 (가격 그대로)
 };
@@ -122,6 +122,7 @@ export class Accounts extends DurableObject {
       if (p === "/acct/wallet/spend" && req.method === "POST") return this.spend(a.aid, body);
       if (p === "/acct/wallet/purchase" && req.method === "POST") return this.purchase(a.aid, body);
       if (p === "/acct/wallet/drop" && req.method === "POST") return this.drop(a.aid, body);
+      if (p === "/acct/wallet/free" && req.method === "POST") return this.freeSummon(a.aid);   // v1.0.46 특수종 첫 소환 무료 (계정당 한 번)
       if (p === "/acct/delete" && req.method === "POST") {      // 계정 · 클라우드 저장 전부 삭제
         for (const t of ["ident", "saves", "acct", "wallet", "nicks"]) this.sql.exec(`DELETE FROM ${t} WHERE aid=?`, a.aid);
         return json({ ok: true });
@@ -146,7 +147,8 @@ export class Accounts extends DurableObject {
     this.sql.exec("DELETE FROM sess WHERE created<?", Date.now() - 15 * 60e3);
     let link = null;
     const la = url.searchParams.get("aid"), lt = url.searchParams.get("token");
-    if (la && lt) { const a = await this.auth({ aid: la, token: lt }); if (a) link = a.aid; }   // 이미 있는 계정에 다른 로그인 추가
+    // v1.0.46: 한 계정에는 로그인 방법 하나만 — 스팀 · 구글 · 네이버를 서로 묶지 않아요 (예전에 묶인 계정은 그대로 둠)
+    if (la || lt) return page("연결할 수 없어요", "한 계정에는 로그인 방법 하나만 쓸 수 있어요. 다른 방법으로 로그인하면 따로 된 계정이 만들어져요.", false);
     this.sql.exec("INSERT OR REPLACE INTO sess(s,created,link_aid,result) VALUES(?,?,?,NULL)", s, Date.now(), link);
     const cb = `${url.origin}/api/auth/cb/${prov}`;
     if (prov === "steam") {
@@ -264,7 +266,17 @@ export class Accounts extends DurableObject {
     const w = this.sql.exec("SELECT crystal, sp_amber, enh_stone, migrated FROM wallet WHERE aid=?", aid).one();
     const once = this.sql.exec("SELECT ref FROM wlog WHERE aid=? AND reason LIKE 'buy:%'", aid).toArray()
       .map(x => x.ref.split(":")[1]).filter(pid => PACKS[pid] && PACKS[pid].once);
-    return { crystal: w.crystal, sp_amber: w.sp_amber, enh_stone: w.enh_stone | 0, migrated: !!w.migrated, bought_once: [...new Set(once)] };
+    const freeUsed = this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + aid).toArray().length > 0;
+    return { crystal: w.crystal, sp_amber: w.sp_amber, enh_stone: w.enh_stone | 0, migrated: !!w.migrated, bought_once: [...new Set(once)], free_used: freeUsed };
+  }
+
+  freeSummon(aid) {             // v1.0.46 특수종 첫 소환 1회 무료 — 계정마다 한 번 (기록이 있으면 거절)
+    const ref = "free_summon:" + aid;
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", ref).toArray().length)
+      return json({ error: "특수종 첫 무료 소환은 계정당 한 번만 받을 수 있어요", used: true, ...this.wallet(aid) }, 409);
+    this.wallet(aid);
+    this.sql.exec("INSERT INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)", ref, aid, "crystal", 0, "free_summon", Date.now());
+    return json({ ok: true, ...this.wallet(aid) });
   }
 
   credit(aid, coin, n, reason, ref) {
