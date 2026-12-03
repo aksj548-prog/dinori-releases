@@ -31,6 +31,13 @@ const PACKS = {
 const COINS = ["crystal", "sp_amber", "enh_stone"];
 // 대륙 원정 최종 난이도(멸종) 승리 → 멸종 결정 드랍 — 확률 · 하루 횟수 · 간격을 서버가 정해요 (게임 challenges.CONT_TOKEN_* 와 같게)
 const DROP = { cont: { n: 3, chance: [0.2, 0.5], day: 10, gap: 40 } };
+// v1.0.50 현장 근무 일지 유료 칸 (게임 economy.ATTEND_REWARDS 의 «paid» 칸과 같게) — 하루 1번 · 같은 칸은 27일 안에 다시 못 받음
+//  28일마다 결정 9 · 특수 호박 30 · 강화석 40 를 넘게 받을 수 없어요 (날짜를 조작해도 최대치는 같음)
+const ATTEND_PAID = {
+  3: ["crystal", 3], 10: ["crystal", 3], 17: ["crystal", 3],
+  5: ["sp_amber", 7], 12: ["sp_amber", 7], 19: ["sp_amber", 8], 26: ["sp_amber", 8],
+  9: ["enh_stone", 10], 16: ["enh_stone", 10], 23: ["enh_stone", 10], 27: ["enh_stone", 10],
+};
 // 온라인 닉네임 — 계정마다 하나, 서로 겹치지 않게 (대소문자 구분 없이)
 const NICK_RE = /^[가-힣A-Za-z0-9_]{2,10}$/;
 const NICK_BAN = ["익명", "운영자", "관리자", "운영진", "다이노리", "admin", "gm", "dinori", "system", "시스템", "공식"];
@@ -122,7 +129,8 @@ export class Accounts extends DurableObject {
       if (p === "/acct/wallet/spend" && req.method === "POST") return this.spend(a.aid, body);
       if (p === "/acct/wallet/purchase" && req.method === "POST") return this.purchase(a.aid, body);
       if (p === "/acct/wallet/drop" && req.method === "POST") return this.drop(a.aid, body);
-      if (p === "/acct/wallet/free" && req.method === "POST") return this.freeSummon(a.aid);   // v1.0.46 특수종 첫 소환 무료 (계정당 한 번)
+      if (p === "/acct/wallet/free" && req.method === "POST") return this.freeSummon(a.aid);
+      if (p === "/acct/wallet/attend" && req.method === "POST") return this.attendPaid(a.aid, body);   // v1.0.50 현장 근무 일지 유료 칸   // v1.0.46 특수종 첫 소환 무료 (계정당 한 번)
       if (p === "/acct/delete" && req.method === "POST") {      // 계정 · 클라우드 저장 전부 삭제
         for (const t of ["ident", "saves", "acct", "wallet", "nicks"]) this.sql.exec(`DELETE FROM ${t} WHERE aid=?`, a.aid);
         return json({ ok: true });
@@ -268,6 +276,23 @@ export class Accounts extends DurableObject {
       .map(x => x.ref.split(":")[1]).filter(pid => PACKS[pid] && PACKS[pid].once);
     const freeUsed = this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + aid).toArray().length > 0;
     return { crystal: w.crystal, sp_amber: w.sp_amber, enh_stone: w.enh_stone | 0, migrated: !!w.migrated, bought_once: [...new Set(once)], free_used: freeUsed };
+  }
+
+  attendPaid(aid, body) {
+    const day = body.day | 0, ref = String(body.ref || ""), pz = ATTEND_PAID[day];
+    if (!pz || !/^[a-f0-9]{16,64}$/.test(ref)) return json({ error: "잘못된 요청" }, 400);
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", `attend:${aid}:${day}:${ref}`).toArray().length) return json({ ok: true, again: true, n: 0, ...this.wallet(aid) });
+    const now = Date.now(), kst = 9 * 3600000;
+    const dayStart = Math.floor((now + kst) / 86400000) * 86400000 - kst;          // 한국 시간 오늘 0시
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE aid=? AND reason='attend' AND created>=?", aid, dayStart).toArray().length)
+      return json({ ok: true, n: 0, why: "today", ...this.wallet(aid) });
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE aid=? AND reason='attend' AND ref LIKE ? AND created>?", aid, `attend:${aid}:${day}:%`, now - 27 * 86400000).toArray().length)
+      return json({ ok: true, n: 0, why: "again", ...this.wallet(aid) });
+    const [coin, n] = pz;
+    this.wallet(aid);
+    this.sql.exec(`UPDATE wallet SET ${coin}=${coin}+? WHERE aid=?`, n, aid);
+    this.sql.exec("INSERT INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)", `attend:${aid}:${day}:${ref}`, aid, coin, n, "attend", now);
+    return json({ ok: true, coin, n, ...this.wallet(aid) });
   }
 
   freeSummon(aid) {             // v1.0.46 특수종 첫 소환 1회 무료 — 계정마다 한 번 (기록이 있으면 거절)
