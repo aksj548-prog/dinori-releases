@@ -141,6 +141,89 @@ export class Community extends DurableObject {
     `);
   }
 
+  plazaMigrate() {               // v1.0.53 게임 속 광장: 글·댓글·채팅에 계정(aid) 기록
+    if (this._plm) return;
+    this._plm = true;
+    for (const t of ["posts", "comments", "chat"]) {
+      try { this.sql.exec(`ALTER TABLE ${t} ADD COLUMN aid TEXT`); } catch (e) { /* 이미 있음 */ }
+    }
+    try { this.sql.exec("CREATE INDEX IF NOT EXISTS posts_aid ON posts(aid, id)"); } catch (e) { /* */ }
+  }
+
+  // ── 게임 속 다이노리 광장 (/api/g/…) — 읽기는 누구나, 쓰기는 계정 연동 + 계정 닉네임 (익명 없음) ──
+  async game(req, ip, p, m, url) {
+    this.plazaMigrate();
+    if (p === "chat" && m === "GET") {
+      const after = parseInt(url.searchParams.get("after") || "0") || 0;
+      const rows = after > 0
+        ? this.sql.exec("SELECT id,nick,body,created FROM chat WHERE hidden=0 AND id>? ORDER BY id LIMIT 80", after).toArray()
+        : this.sql.exec("SELECT id,nick,body,created FROM chat WHERE hidden=0 ORDER BY id DESC LIMIT 60").toArray().reverse();
+      const hid = after > 0 ? this.sql.exec("SELECT id FROM chat WHERE hidden=1 AND id>? ORDER BY id DESC LIMIT 50", Math.max(0, after - 300)).toArray().map(r => r.id) : [];
+      return json({ msgs: rows, hidden: hid, online: this.ctx.getWebSockets().length });
+    }
+    if (m !== "POST") return json({ error: "없는 주소예요" }, 404);
+    const d = await req.json().catch(() => ({}));
+    if (p === "badge") {                     // 알림 점: 최신 글 · 채팅 번호 + 내 글 댓글 수
+      const one = (q) => (this.sql.exec(q).toArray()[0] || {}).n || 0;
+      const out = { post_last: one("SELECT MAX(id) n FROM posts WHERE hidden=0"), chat_last: one("SELECT MAX(id) n FROM chat WHERE hidden=0"), my: [] };
+      const a = await this.acctInfo(d);
+      if (a.ok) out.my = this.sql.exec("SELECT id,title,comments FROM posts WHERE aid=? AND hidden=0 ORDER BY id DESC LIMIT 30", a.aid).toArray();
+      return json(out);
+    }
+    if (this.banned(ip)) return json({ error: "이용이 제한됐어요" }, 403);
+    const a = await this.acctInfo(d);
+    if (!a.ok) return json({ error: "계정을 연동해야 글을 쓸 수 있어요", need: "link" }, 401);
+    if (!a.nick) return json({ error: "연구원 수첩에서 온라인 닉네임을 먼저 정해 주세요", need: "nick" }, 400);
+    const nick = a.nick, aid = a.aid, key = "a:" + aid;
+    if (p === "chat") {
+      const body = clean(d.body, LIMITS.chat);
+      if (!body) return json({ error: "할 말을 써 주세요" }, 400);
+      if (this.tooFast(key, "chat", LIMITS.chatGap)) return json({ error: "조금 천천히 말해 주세요" }, 429);
+      const created = Date.now();
+      const id = this.sql.exec("INSERT INTO chat(nick,body,ip,created,aid) VALUES(?,?,?,?,?) RETURNING id", nick, body, ip, created, aid).one().id;
+      if (id % 50 === 0) this.sql.exec("DELETE FROM chat WHERE id <= ?", id - LIMITS.chatKeep);
+      const msg = { id, nick, body, created };
+      this.broadcast({ t: "msg", msg });
+      return json({ msg });
+    }
+    if (p === "posts") {
+      const type = TYPES.includes(d.type) ? d.type : "free";
+      const title = clean(d.title, LIMITS.title), body = clean(d.body, LIMITS.body);
+      let img = null, mime = null;
+      if (d.image) {
+        const mm = String(d.image).match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+        if (!mm) return json({ error: "그림 형식이 올바르지 않아요" }, 400);
+        mime = mm[1];
+        img = Uint8Array.from(atob(mm[2]), c => c.charCodeAt(0));
+        if (img.byteLength > LIMITS.image) return json({ error: "그림이 너무 커요 (1.8MB 이하)" }, 400);
+      }
+      if (!title) return json({ error: "제목을 써 주세요" }, 400);
+      if (type === "shot" && !img) return json({ error: "올릴 화면이 없어요" }, 400);
+      if (type !== "shot" && body.length < 5) return json({ error: "내용을 조금 더 써 주세요 (5글자 이상)" }, 400);
+      const wait = this.tooFast(key, "post", LIMITS.postGap);
+      if (wait) return json({ error: `${wait}초 뒤에 다시 올릴 수 있어요` }, 429);
+      const id = this.sql.exec("INSERT INTO posts(type,title,body,nick,ip,created,has_img,aid) VALUES(?,?,?,?,?,?,?,?) RETURNING id",
+        type, title, body, nick, ip, Date.now(), img ? 1 : 0, aid).one().id;
+      if (img) this.sql.exec("INSERT INTO images(post_id,mime,data) VALUES(?,?,?)", id, mime, img);
+      this.broadcast({ t: "post", post: { id, type, title, nick } });
+      return json({ id });
+    }
+    let r;
+    if ((r = p.match(/^posts\/(\d+)\/comments$/))) {
+      const id = +r[1], body = clean(d.body, LIMITS.comment);
+      if (!body) return json({ error: "댓글을 써 주세요" }, 400);
+      if (!this.sql.exec("SELECT 1 FROM posts WHERE id=? AND hidden=0", id).toArray().length) return json({ error: "없는 글이에요" }, 404);
+      const wait = this.tooFast(key, "comment", LIMITS.commentGap);
+      if (wait) return json({ error: `${wait}초 뒤에 다시 쓸 수 있어요` }, 429);
+      const created = Date.now();
+      const cid = this.sql.exec("INSERT INTO comments(post_id,nick,body,ip,created,aid) VALUES(?,?,?,?,?,?) RETURNING id", id, nick, body, ip, created, aid).one().id;
+      this.sql.exec("UPDATE posts SET comments=comments+1 WHERE id=?", id);
+      return json({ comment: { id: cid, nick, body, created } });
+    }
+    if ((r = p.match(/^posts\/(\d+)\/like$/))) return this.like(key, +r[1]);
+    return json({ error: "없는 주소예요" }, 404);
+  }
+
   pvpMigrate() {
     if (this._pvpm) return;
     this._pvpm = true;
@@ -191,6 +274,7 @@ export class Community extends DurableObject {
       if (p === "/report" && m === "POST") return this.report(req, ip);
       if (p === "/admin" && m === "POST") return this.admin(req);
       if (p.startsWith("/pvp/")) return this.pvp(req, ip, p.slice(5), m, url);
+      if (p.startsWith("/g/")) return this.game(req, ip, p.slice(3), m, url);
       return json({ error: "없는 주소예요" }, 404);
     } catch (e) {
       return json({ error: "서버 오류: " + String(e.message || e).slice(0, 120) }, 500);
