@@ -7,6 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 const json = (d, s = 200) => new Response(JSON.stringify(d), {
   status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
 });
+const hx = (v, n) => String(v || "").slice(0, n).replace(/[<>&"]/g, "");
 const page = (title, msg, ok = true) => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>다이노리 · ${title}</title><body style="font-family:sans-serif;background:#f4eedc;color:#333;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
 <div style="background:#fffbee;border:2px solid ${ok ? "#3a6e4e" : "#b55"};border-radius:12px;padding:32px 40px;text-align:center;max-width:420px">
@@ -209,9 +210,9 @@ export class Accounts extends DurableObject {
       const code = url.searchParams.get("code");
       if (!code) return page("취소됨", "네이버 로그인을 취소했어요.", false);
       const t = await fetch("https://nid.naver.com/oauth2.0/token?" + new URLSearchParams({ grant_type: "authorization_code", client_id: this.env.NAVER_ID, client_secret: this.env.NAVER_SECRET, code, state: s })).then(r => r.json());
-      if (!t.access_token) return page("확인 실패", "네이버 로그인을 확인하지 못했어요.", false);
+      if (!t.access_token) return page("확인 실패", `네이버 로그인을 확인하지 못했어요. (토큰: ${hx(t.error || "?", 40)} ${hx(t.error_description, 80)})`, false);
       const me = await fetch("https://openapi.naver.com/v1/nid/me", { headers: { authorization: "Bearer " + t.access_token } }).then(r => r.json());
-      if (!me.response || !me.response.id) return page("확인 실패", "네이버 로그인을 확인하지 못했어요.", false);
+      if (!me.response || !me.response.id) return page("확인 실패", `네이버 로그인을 확인하지 못했어요. (프로필: ${hx(me.resultcode || "?", 20)} ${hx(me.message, 80)})`, false);
       pid = me.response.id;
     }
     return this.finish(prov, pid, pname, ss, s);
