@@ -597,3 +597,7 @@ body main.doc:has([id="summon"]) .table-scroll td:first-child {
   body main.doc table.dex td:last-child {white-space:normal;min-width:8em}
   body main.doc table.dex details[open] {white-space:normal;max-width:34em}
 }
+
+body main.doc figure.shot {margin:16px 0 22px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:8px;box-shadow:0 2px 0 #30261822}
+body main.doc figure.shot img {display:block;width:100%;height:auto;border-radius:8px}
+body main.doc figure.shot figcaption {margin:8px 4px 2px;font-size:.92em;line-height:1.55;color:var(--muted,#6b5a44)}
