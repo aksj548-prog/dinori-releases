@@ -588,9 +588,9 @@ export class Community extends DurableObject {
         ...(Number.isFinite(+d.hk) && +d.hk > 0 ? { hk: Math.max(0.5, Math.min(1.6, +d.hk)) } : {}),
         ...(CLADES.includes(d.clade) ? { clade: d.clade } : {}),
       })).filter(d => /^[a-z0-9_]+$/.test(d.kind));
-      for (const d of team) {                               // 공속으로 얻는 1초당 피해는 최대 +30% (게임 상한 +20% · 재능 +5% 에 여유)
+      for (const d of team) {                               // 공속으로 얻는 1초당 피해는 최대 +45% (게임: 재능 ×1.15 · 장비 +20% = 1.38 에 여유)
         const ai = d.ai || 1.3, hk = d.hk || 1;
-        if (hk * 1.3 / ai > 1.3) d.hk = ai;
+        if (hk * 1.3 / ai > 1.45) d.hk = 1.45 * ai / 1.3;
       }
       if (!team.length) return json({ error: "올릴 공룡이 없어요" }, 400);
       const power = team.reduce((a, d) => a + Math.floor(d.hp * 0.5 + d.atk * 3 + d.df * 2), 0);
