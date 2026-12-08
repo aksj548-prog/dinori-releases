@@ -97,7 +97,7 @@ export class BrawlHall extends DurableObject {
     const players = humans.map(h => ({ name: h.nick, human: true, units: h.units, power: h.power, aid: h.aid, tok: rid() }));
     for (let i = 0; players.length < 10; i++) {
       const tmpl = humans[i % humans.length].units;
-      const tp = avg * (0.85 + R() * 0.27), scale = tp / Math.max(1, humans[i % humans.length].power);
+      const tp = avg * (0.93 + R() * 0.14), scale = tp / Math.max(1, humans[i % humans.length].power);   // 12/08 사람 평균 세기 ±7%
       const units = botUnits(R, tmpl, scale);
       players.push({ name: names[i % names.length], human: false, units, power: units.reduce((a, u) => a + u.rating, 0) });
     }
