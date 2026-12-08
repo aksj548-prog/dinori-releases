@@ -1,0 +1,235 @@
+// 대난투극 온라인 — 로비(사람 모으기) + 방(전투 10Hz) Durable Object
+// · /api/brawl/lobby  (WebSocket) : join → 대기(최대 90초 · 2명 이상이면 «AI 와 바로 시작») → match {room, tok}
+// · /api/brawl/room/<id> (WebSocket ?tok=) : intro → 0.1초마다 상태 → 끝나면 result
+// 규칙: 혼자(사람 1명)는 시작 안 함 — 90초가 지나도 한 명 더 올 때까지 기다림. 테스트 버전(test)은 혼자 바로 시작 · 보상 없음.
+import { DurableObject } from "cloudflare:workers";
+import { Brawl, cleanUnit, botUnits, BOT_NAMES, rng, TICK } from "./brawl.js";
+
+const WAIT_MS = 90_000;           // 최대 대기
+const START_MS = 6_000;           // 방이 만들어진 뒤 모두 들어올 때까지 (다 들어오면 바로)
+const KEEP_MS = 30_000;           // 끝난 뒤 방 유지
+const DAILY = 5;                  // 하루 보상 판 수 (한국 날짜)
+const REWARD = { win: { ammo: 400, amber: 2 }, lose: { ammo: 150, amber: 0 }, draw: { ammo: 250, amber: 1 }, mvp: { ammo: 100 }, capkill: { ammo: 100 } };
+const kstDay = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+const send = (ws, o) => { try { ws.send(JSON.stringify(o)); } catch (e) { /* 끊김 */ } };
+const rid = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("");
+
+export class BrawlHall extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.q = [];                  // 로비 대기열 [{ws, aid, nick, units, power, joined}]
+    this.deadline = 0;
+    this.timer = null;
+    this.room = null;             // 방: {b, seats:[{tok, aid, nick, ws, human}], loop, test, started}
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    if (p === "/api/brawl/lobby") return this.lobbyWs(req);
+    if (p === "/internal/brawl/init") return this.roomInit(await req.json());
+    if (p === "/internal/brawl/reward") return this.rewardCheck(await req.json());
+    if (p.startsWith("/api/brawl/room/")) return this.roomWs(req, url);
+    if (p === "/api/brawl/status") return Response.json({ waiting: this.q.length, left: this.left() });
+    return new Response("not found", { status: 404 });
+  }
+
+  // ───────────── 로비 ─────────────
+  left() { return this.q.length && this.deadline ? Math.max(0, Math.ceil((this.deadline - Date.now()) / 1000)) : 0; }
+
+  lobbyWs(req) {
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("websocket only", { status: 426 });
+    const [client, ws] = Object.values(new WebSocketPair());
+    ws.accept();
+    let me = null;
+    ws.addEventListener("message", async (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.t === "join" && !me) {
+        const ac = await this.acct(m);
+        if (!ac.ok || !ac.nick) { send(ws, { t: "error", msg: "계정 연동(온라인 닉네임)을 해야 참가할 수 있어요" }); ws.close(1000); return; }
+        const units = (Array.isArray(m.team) ? m.team : []).slice(0, 5).map(cleanUnit).filter(Boolean);
+        if (units.length < 1) { send(ws, { t: "error", msg: "출전할 공룡이 없어요" }); ws.close(1000); return; }
+        const power = units.reduce((a, u) => a + u.rating, 0);
+        for (const o of this.q.filter(x => x.aid === ac.aid)) { send(o.ws, { t: "error", msg: "다른 창에서 들어왔어요" }); try { o.ws.close(1000); } catch (e) { /* */ } }
+        this.q = this.q.filter(x => x.aid !== ac.aid);
+        me = { ws, aid: ac.aid, nick: ac.nick, units, power, joined: Date.now() };
+        if (m.test) { this.startMatch([me], true); return; }          // 테스트 버전: 혼자 바로 (보상 없음)
+        this.q.push(me);
+        if (this.q.length === 1) this.deadline = Date.now() + (+this.env.BRAWL_WAIT_MS || WAIT_MS);
+        this.lobbyTick();
+      } else if (m.t === "start_now" && me && this.q.includes(me) && this.q.length >= 2) {
+        this.startMatch(this.q.splice(0, 10), false);
+      }
+    });
+    const bye = () => { if (me) { this.q = this.q.filter(x => x !== me); if (!this.q.length) this.deadline = 0; this.lobbyCast(); } };
+    ws.addEventListener("close", bye);
+    ws.addEventListener("error", bye);
+    if (!this.timer) this.timer = setInterval(() => this.lobbyTick(), 1000);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  lobbyTick() {
+    if (this.q.length >= 10) { this.startMatch(this.q.splice(0, 10), false); }
+    else if (this.q.length >= 2 && this.deadline && Date.now() >= this.deadline) { this.startMatch(this.q.splice(0, 10), false); }
+    this.lobbyCast();
+    if (!this.q.length && this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+
+  lobbyCast() {
+    const left = this.left();
+    const msg = { t: "lobby", n: this.q.length, names: this.q.map(x => x.nick), left, solo: this.q.length === 1 && left === 0, can_start: this.q.length >= 2 };
+    for (const x of this.q) send(x.ws, msg);
+  }
+
+  async startMatch(humans, test) {
+    if (!this.q.length) this.deadline = 0;
+    const id = rid(), seed = (Math.random() * 2 ** 32) >>> 0, R = rng(seed);
+    const avg = humans.reduce((a, h) => a + h.power, 0) / humans.length;
+    const names = BOT_NAMES.slice().sort(() => R() - 0.5);
+    const players = humans.map(h => ({ name: h.nick, human: true, units: h.units, power: h.power, aid: h.aid, tok: rid() }));
+    for (let i = 0; players.length < 10; i++) {
+      const tmpl = humans[i % humans.length].units;
+      const tp = avg * (0.85 + R() * 0.27), scale = tp / Math.max(1, humans[i % humans.length].power);
+      const units = botUnits(R, tmpl, scale);
+      players.push({ name: names[i % names.length], human: false, units, power: units.reduce((a, u) => a + u.rating, 0) });
+    }
+    const stub = this.env.BRAWL.get(this.env.BRAWL.idFromName("room:" + id));
+    await stub.fetch(new Request("https://internal/internal/brawl/init", { method: "POST", body: JSON.stringify({ id, seed, players, test }) }));
+    for (const h of humans) {
+      const pl = players.find(x => x.aid === h.aid);
+      send(h.ws, { t: "match", room: id, tok: pl.tok, humans: humans.length });
+      try { h.ws.close(1000); } catch (e) { /* */ }
+    }
+    this.lobbyCast();
+  }
+
+  async acct(m) {
+    if (this.env.BRAWL_DEV === "1" && m.devnick) return { ok: true, aid: "dev:" + m.devnick, nick: String(m.devnick).slice(0, 12) };   // 로컬 시험(.dev.vars)만
+    if (!m.aid || !m.token) return { ok: false };
+    try {
+      const res = await this.env.ACCOUNTS.get(this.env.ACCOUNTS.idFromName("main")).fetch(new Request("https://internal/internal/nick", {
+        method: "POST", body: JSON.stringify({ aid: m.aid, token: m.token }) }));
+      return await res.json();
+    } catch (e) { return { ok: false }; }
+  }
+
+  // 하루 보상 판 수 — 로비 DO 하나에 기록 (방이 끝날 때 물어봄)
+  rewardCheck(body) {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS brawl_daily(day TEXT, aid TEXT, n INTEGER, PRIMARY KEY(day, aid))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS brawl_log(id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, created INTEGER, data TEXT)");
+    const day = kstDay(), ok = {};
+    for (const aid of body.aids || []) {
+      const r = this.sql.exec("SELECT n FROM brawl_daily WHERE day=? AND aid=?", day, aid).toArray()[0];
+      const n = r ? r.n : 0;
+      ok[aid] = n < DAILY;
+      if (ok[aid]) this.sql.exec("INSERT OR REPLACE INTO brawl_daily(day, aid, n) VALUES(?,?,?)", day, aid, n + 1);
+    }
+    this.sql.exec("INSERT INTO brawl_log(room, created, data) VALUES(?,?,?)", body.room || "", Date.now(), JSON.stringify(body.summary || {}));
+    return Response.json({ ok, daily: DAILY });
+  }
+
+  // ───────────── 방 ─────────────
+  roomInit(body) {
+    const b = new Brawl(body.players.map(p => ({ name: p.name, human: p.human, units: p.units, power: p.power })), body.seed);
+    for (const p of b.players) p.ai = true;          // 들어오기 전까지는 AI 가 대신
+    this.room = { id: body.id, b, test: !!body.test, started: false, created: Date.now(), done: false,
+      seats: body.players.map((p, i) => ({ idx: i, tok: p.tok || null, aid: p.aid || null, nick: p.name, human: p.human, ws: null, left: false })) };
+    this.room.loop = setInterval(() => this.roomTick(), TICK * 1000);
+    return Response.json({ ok: true });
+  }
+
+  roomWs(req, url) {
+    const r = this.room;
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("websocket only", { status: 426 });
+    const seat = r && r.seats.find(s => s.tok && s.tok === url.searchParams.get("tok"));
+    if (!seat || r.done) return new Response("no room", { status: 404 });
+    const [client, ws] = Object.values(new WebSocketPair());
+    ws.accept();
+    if (seat.ws) { try { seat.ws.close(1000); } catch (e) { /* */ } }
+    seat.ws = ws; seat.left = false;
+    const pl = r.b.players[seat.idx];
+    pl.ai = false;
+    send(ws, { t: "intro", me: seat.idx, test: r.test, started: r.started, ...r.b.intro() });
+    ws.addEventListener("message", (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      const now = Date.now();
+      if (seat.last && now - seat.last < 150) return;          // 명령 도배 막기
+      seat.last = now;
+      const b = r.b;
+      if (!r.started || b.over) return;
+      let msg = null;
+      if (m.t === "cmd") { if (!b.command(pl, m.c)) msg = "상대 대장은 이미 쓰러졌어요"; }
+      else if (m.t === "focus") { if (!b.setFocus(pl, m.uid | 0, !!m.fossil)) msg = "집중할 수 없는 대상이에요"; }
+      else if (m.t === "potion") msg = b.potion(pl);
+      else if (m.t === "revive") msg = b.revive(pl, Number.isInteger(m.uid) ? m.uid : null) || "되살리는 중… (2초)";
+      if (msg) send(ws, { t: "say", msg });
+    });
+    const bye = () => { if (seat.ws === ws) { seat.ws = null; seat.left = !r.done; if (!r.b.over) pl.ai = true; } };   // 끊기면 AI 가 대신 (다시 들어오면 돌려받음)
+    ws.addEventListener("close", bye);
+    ws.addEventListener("error", bye);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  roomTick() {
+    const r = this.room;
+    if (!r) return;
+    const now = Date.now();
+    const humans = r.seats.filter(s => s.human);
+    if (!r.started) {
+      const all = humans.every(s => s.ws);
+      if (all || now - r.created > START_MS) {
+        r.started = true;
+        for (const s of humans) if (!s.ws) s.left = true;
+        this.cast({ t: "go" });
+      } else return;
+    }
+    const b = r.b;
+    if (!b.over) {
+      for (let k = 0, n = Math.max(1, +this.env.BRAWL_FAST || 1); k < n && !b.over; k++) b.step(TICK);   // BRAWL_FAST: 로컬 시험 빨리 감기
+      const ev = b.events.splice(0);
+      for (const s of r.seats) if (s.ws) send(s.ws, { t: "s", ...b.snapshot(s.idx), ev });
+      if (b.over) this.roomEnd();
+    } else if (now - r.ended > KEEP_MS || humans.every(s => !s.ws)) {
+      clearInterval(r.loop);
+      for (const s of r.seats) if (s.ws) { try { s.ws.close(1000); } catch (e) { /* */ } }
+      this.room = null;
+    }
+  }
+
+  cast(o) { for (const s of this.room.seats) if (s.ws) send(s.ws, o); }
+
+  async roomEnd() {
+    const r = this.room, b = r.b, res = b.result;
+    r.done = true; r.ended = Date.now();
+    const mvpU = b.units.find(u => u.uid === res.mvp);
+    const capKiller = [0, 1].map(t => b.units.find(u => u.capt && u.team === t && !u.alive));
+    const humans = r.seats.filter(s => s.human && !s.left && s.aid);
+    let ok = {};
+    if (!r.test && humans.length) {
+      try {
+        const st = this.env.BRAWL.get(this.env.BRAWL.idFromName("lobby"));
+        const rr = await st.fetch(new Request("https://internal/internal/brawl/reward", { method: "POST",
+          body: JSON.stringify({ room: r.id, aids: humans.map(s => s.aid), summary: { winner: res.winner, why: res.why, score: res.score, t: Math.round(res.time),
+            humans: r.seats.filter(s => s.human).map(s => s.nick) } }) }));
+        ok = (await rr.json()).ok || {};
+      } catch (e) { ok = {}; }
+    }
+    for (const s of r.seats) {
+      if (!s.ws) continue;
+      const pl = b.players[s.idx];
+      const draw = res.winner === null, win = !draw && res.winner === pl.team;
+      let reward = null, rwhy = r.test ? "테스트 버전이라 보상은 없어요" : "";
+      if (!r.test && s.aid && !s.left) {
+        if (ok[s.aid]) {
+          const base = draw ? REWARD.draw : (win ? REWARD.win : REWARD.lose);
+          reward = { ammo: base.ammo, amber: base.amber || 0 };
+          if (mvpU && mvpU.pl === pl) reward.ammo += REWARD.mvp.ammo;
+          if (capKiller[1 - pl.team]) reward.ammo += REWARD.capkill.ammo;
+        } else rwhy = `오늘 보상은 ${DAILY}판까지 받았어요`;
+      } else if (s.left) rwhy = "중간에 나가서 보상이 없어요";
+      send(s.ws, { t: "result", ...res, me: s.idx, team: pl.team, win, draw, mvp_name: mvpU ? [mvpU.pl.name, mvpU.name, Math.floor(mvpU.dmg)] : null, reward, rwhy });
+    }
+  }
+}

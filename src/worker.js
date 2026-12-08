@@ -1,6 +1,7 @@
 // 다이노리 커뮤니티 — 실시간 채팅 · 공략글 · 스크린샷
 // Cloudflare Worker + Durable Object(SQLite) 하나에 모두 저장. 추가 설정(D1·R2) 없이 동작.
 import { DurableObject } from "cloudflare:workers";
+export { BrawlHall } from "./brawl_hall.js";
 export { Accounts } from "./accounts.js";
 
 const LIMITS = {
@@ -106,6 +107,11 @@ export default {
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
     if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/"))     // 계정 연동 · 클라우드 저장
       return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
+    if (url.pathname.startsWith("/api/brawl/")) {                        // 대난투극 온라인 (로비 하나 · 판마다 방 하나)
+      const m = url.pathname.match(/^\/api\/brawl\/room\/([0-9a-f]{24})$/);
+      const name = m ? "room:" + m[1] : "lobby";
+      return env.BRAWL.get(env.BRAWL.idFromName(name)).fetch(req);
+    }
     const stub = env.COMMUNITY.get(env.COMMUNITY.idFromName("main"));
     const h = new Headers(req.headers);
     h.set("x-ip", req.headers.get("CF-Connecting-IP") || "0.0.0.0");

@@ -13,10 +13,10 @@
     "run_worker_first": ["/api/*"]
   },
   "durable_objects": {
-    "bindings": [{ "name": "COMMUNITY", "class_name": "Community" }, { "name": "ACCOUNTS", "class_name": "Accounts" }]
+    "bindings": [{ "name": "COMMUNITY", "class_name": "Community" }, { "name": "ACCOUNTS", "class_name": "Accounts" }, { "name": "BRAWL", "class_name": "BrawlHall" }]
   },
   // v2: 계정 연동 · 클라우드 저장 (구글·네이버는 비밀값 GOOGLE_ID · GOOGLE_SECRET · NAVER_ID · NAVER_SECRET 를 Cloudflare 에서 넣어야 켜짐)
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Community"] }, { "tag": "v2", "new_sqlite_classes": ["Accounts"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Community"] }, { "tag": "v2", "new_sqlite_classes": ["Accounts"] }, { "tag": "v3", "new_sqlite_classes": ["BrawlHall"] }],
   "vars": {
     // 관리자 비밀번호의 SHA-256 (비밀번호 자체는 저장소에 없음)
     "ADMIN_HASH": "0de98070fcc00d9dd2df5d4f4ab122f93cc728499327b968c1dad3f1523730e1"
