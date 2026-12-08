@@ -28,8 +28,10 @@ const PACKS = {
   starter_pack: { crystal: 40, once: true },
   sp_amber_3: { sp_amber: 30 }, sp_amber_11: { sp_amber: 110 }, sp_amber_36: { sp_amber: 360 },   // 11/25 지급량 10배 (가격 그대로)
   enh_stone_5: { enh_stone: 50 }, enh_stone_16: { enh_stone: 160 }, enh_stone_55: { enh_stone: 550 },   // 지급량 10배 (가격 그대로)
+  awaken_1: { awaken_stone: 1 }, phoenix_5: { phoenix_feather: 5 },      // 12/08 패시브 — 각성의 돌 1개 5,500원 · 봉황의 깃 5개 1,100원 (결제로만)
 };
-const COINS = ["crystal", "sp_amber", "enh_stone"];
+const COINS = ["crystal", "sp_amber", "enh_stone", "awaken_stone", "phoenix_feather"];
+const COIN_KO = { crystal: "멸종 결정", sp_amber: "특수 호박", enh_stone: "강화석", awaken_stone: "각성의 돌", phoenix_feather: "봉황의 깃" };
 // 대륙 원정 최종 난이도(멸종) 승리 → 멸종 결정 드랍 — 확률 · 하루 횟수 · 간격을 서버가 정해요 (게임 challenges.CONT_TOKEN_* 와 같게)
 const DROP = { cont: { n: 3, chance: [0.2, 0.5], day: 10, gap: 40 } };
 // v1.0.50 현장 근무 일지 유료 칸 (게임 economy.ATTEND_REWARDS 의 «paid» 칸과 같게) — 하루 1번 · 같은 칸은 27일 안에 다시 못 받음
@@ -49,7 +51,7 @@ function nickBad(n) {
   if (NICK_BAN.some(w => low.includes(w))) return "쓸 수 없는 단어가 들어 있어요";
   return null;
 }
-const MIGRATE_CAP = { crystal: 3000, sp_amber: 300, enh_stone: 0 };   // 강화석은 옮기지 않음 (게임에서 얻은 건 세이브에 그대로)     // 예전 세이브에서 옮겨 오는 양 상한 (고친 세이브 대비)
+const MIGRATE_CAP = { crystal: 3000, sp_amber: 300, enh_stone: 0, awaken_stone: 0, phoenix_feather: 0 };   // 강화석은 옮기지 않음 (게임에서 얻은 건 세이브에 그대로)     // 예전 세이브에서 옮겨 오는 양 상한 (고친 세이브 대비)
 
 export class Accounts extends DurableObject {
   constructor(ctx, env) {
@@ -68,6 +70,7 @@ export class Accounts extends DurableObject {
       CREATE TABLE IF NOT EXISTS nicks(low TEXT PRIMARY KEY, aid TEXT UNIQUE, nick TEXT, created INTEGER);
     `);
     try { this.sql.exec("ALTER TABLE wallet ADD COLUMN enh_stone INTEGER DEFAULT 0"); } catch (e) { /* 이미 있음 */ }
+    for (const c of ["awaken_stone", "phoenix_feather"]) { try { this.sql.exec(`ALTER TABLE wallet ADD COLUMN ${c} INTEGER DEFAULT 0`); } catch (e) { /* 이미 있음 */ } }
     this.last = new Map();
   }
 
@@ -272,11 +275,12 @@ export class Accounts extends DurableObject {
   // ── 지갑 ──
   wallet(aid) {
     this.sql.exec("INSERT OR IGNORE INTO wallet(aid) VALUES(?)", aid);
-    const w = this.sql.exec("SELECT crystal, sp_amber, enh_stone, migrated FROM wallet WHERE aid=?", aid).one();
+    const w = this.sql.exec("SELECT crystal, sp_amber, enh_stone, awaken_stone, phoenix_feather, migrated FROM wallet WHERE aid=?", aid).one();
     const once = this.sql.exec("SELECT ref FROM wlog WHERE aid=? AND reason LIKE 'buy:%'", aid).toArray()
       .map(x => x.ref.split(":")[1]).filter(pid => PACKS[pid] && PACKS[pid].once);
     const freeUsed = this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + aid).toArray().length > 0;
-    return { crystal: w.crystal, sp_amber: w.sp_amber, enh_stone: w.enh_stone | 0, migrated: !!w.migrated, bought_once: [...new Set(once)], free_used: freeUsed };
+    return { crystal: w.crystal, sp_amber: w.sp_amber, enh_stone: w.enh_stone | 0, awaken_stone: w.awaken_stone | 0, phoenix_feather: w.phoenix_feather | 0,
+      migrated: !!w.migrated, bought_once: [...new Set(once)], free_used: freeUsed };
   }
 
   attendPaid(aid, body) {
@@ -335,7 +339,7 @@ export class Accounts extends DurableObject {
     if (!COINS.includes(coin) || n <= 0 || n > 10000 || !/^[a-f0-9]{16,64}$/.test(ref)) return json({ error: "잘못된 요청" }, 400);
     if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", ref).toArray().length) return json({ ok: true, again: true, ...this.wallet(aid) });   // 같은 요청 다시 (통신 끊김 뒤)
     const w = this.wallet(aid);
-    if (w[coin] < n) return json({ error: { crystal: "멸종 결정이 모자라요", sp_amber: "특수 호박이 모자라요", enh_stone: "강화석이 모자라요" }[coin], short: true, ...w }, 409);
+    if (w[coin] < n) return json({ error: `${COIN_KO[coin]}이(가) 모자라요`, short: true, ...w }, 409);
     this.sql.exec(`UPDATE wallet SET ${coin}=${coin}-? WHERE aid=? AND ${coin}>=?`, n, aid, n);
     this.sql.exec("INSERT INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)", ref, aid, coin, -n, String(body.reason || "spend").slice(0, 40), Date.now());
     return json({ ok: true, ...this.wallet(aid) });

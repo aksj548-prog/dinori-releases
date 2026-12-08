@@ -10,6 +10,10 @@ const START_MS = 6_000;           // 방이 만들어진 뒤 모두 들어올 �
 const KEEP_MS = 30_000;           // 끝난 뒤 방 유지
 const DAILY = 5;                  // 하루 보상 판 수 (한국 날짜)
 const REWARD = { win: { ammo: 400, amber: 2 }, lose: { ammo: 150, amber: 0 }, draw: { ammo: 250, amber: 1 }, mvp: { ammo: 100 }, capkill: { ammo: 100 } };
+// 랭킹 — 점수로 등급 (아이언 → 실버 → 골드 → 다이아몬드 → 마스터) · 테스트 판 · 혼자 판은 안 셈
+const RANK_PTS = { win: 30, draw: 5, lose: -20, left: -20, mvp: 10, capkill: 5 };
+const TIERS = [["마스터", 1800], ["다이아몬드", 1200], ["골드", 700], ["실버", 300], ["아이언", 0]];
+const tierOf = s => (TIERS.find(([, lo]) => s >= lo) || TIERS[TIERS.length - 1])[0];
 const kstDay = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
 const send = (ws, o) => { try { ws.send(JSON.stringify(o)); } catch (e) { /* 끊김 */ } };
 const rid = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("");
@@ -32,6 +36,8 @@ export class BrawlHall extends DurableObject {
     if (p === "/internal/brawl/init") return this.roomInit(await req.json());
     if (p === "/internal/brawl/reward") return this.rewardCheck(await req.json());
     if (p.startsWith("/api/brawl/room/")) return this.roomWs(req, url);
+    if (p === "/internal/brawl/rank") return this.rankApply(await req.json());
+    if (p === "/api/brawl/rank" && req.method === "POST") return this.rankList(await req.json().catch(() => ({})));
     if (p === "/api/brawl/status") return Response.json({ waiting: this.q.length, left: this.left() });
     return new Response("not found", { status: 404 });
   }
@@ -130,6 +136,46 @@ export class BrawlHall extends DurableObject {
     return Response.json({ ok, daily: DAILY });
   }
 
+  // 랭킹 점수 — 로비 DO 하나에 기록 (방이 끝날 때 보냄)
+  rankTable() {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS brawl_rank(aid TEXT PRIMARY KEY, nick TEXT, score INTEGER, wins INTEGER, games INTEGER, updated INTEGER)");
+  }
+
+  rankApply(body) {
+    this.rankTable();
+    const out = {};
+    for (const e of body.list || []) {
+      if (!e.aid || out[e.aid]) continue;
+      const r = this.sql.exec("SELECT score, wins, games FROM brawl_rank WHERE aid=?", e.aid).toArray()[0] || { score: 0, wins: 0, games: 0 };
+      let d = RANK_PTS[e.res] || 0;
+      if (e.res !== "left") { if (e.mvp) d += RANK_PTS.mvp; if (e.cap) d += RANK_PTS.capkill; }
+      const score = Math.max(0, r.score + d);
+      this.sql.exec("INSERT OR REPLACE INTO brawl_rank(aid, nick, score, wins, games, updated) VALUES(?,?,?,?,?,?)",
+        e.aid, String(e.nick || "").slice(0, 12), score, r.wins + (e.res === "win" ? 1 : 0), r.games + 1, Date.now());
+      out[e.aid] = { score, delta: score - r.score, tier: tierOf(score), old_tier: tierOf(r.score) };
+    }
+    return Response.json({ ok: true, rank: out });
+  }
+
+  async rankList(body) {
+    this.rankTable();
+    const top = this.sql.exec("SELECT aid, nick, score, wins, games FROM brawl_rank WHERE games>0 ORDER BY score DESC, wins DESC, updated ASC LIMIT 100").toArray()
+      .map((r, i) => ({ n: i + 1, nick: r.nick, score: r.score, tier: tierOf(r.score), wins: r.wins, games: r.games, aid: r.aid }));
+    let me = null;
+    const a = (body.aid && body.token) || (this.env.BRAWL_DEV === "1" && body.devnick) ? await this.acct(body) : { ok: false };
+    if (a.ok) {
+      const r = this.sql.exec("SELECT score, wins, games, updated FROM brawl_rank WHERE aid=?", a.aid).toArray()[0];
+      if (r) {
+        const above = this.sql.exec("SELECT COUNT(*) AS c FROM brawl_rank WHERE games>0 AND (score>? OR (score=? AND (wins>? OR (wins=? AND updated<?))))",
+          r.score, r.score, r.wins, r.wins, r.updated).one().c;
+        me = { n: above + 1, nick: a.nick, score: r.score, tier: tierOf(r.score), wins: r.wins, games: r.games };
+      } else me = { n: 0, nick: a.nick, score: 0, tier: tierOf(0), wins: 0, games: 0 };
+    }
+    const total = this.sql.exec("SELECT COUNT(*) AS c FROM brawl_rank WHERE games>0").one().c;
+    return Response.json({ top: top.map(({ aid, ...x }) => ({ ...x, me: a.ok && aid === a.aid })), me, total,
+      tiers: TIERS.map(([nm, lo]) => [nm, lo]) });
+  }
+
   // ───────────── 방 ─────────────
   roomInit(body) {
     const b = new Brawl(body.players.map(p => ({ name: p.name, human: p.human, units: p.units, power: p.power })), body.seed);
@@ -206,7 +252,20 @@ export class BrawlHall extends DurableObject {
     const mvpU = b.units.find(u => u.uid === res.mvp);
     const capKiller = [0, 1].map(t => b.units.find(u => u.capt && u.team === t && !u.alive));
     const humans = r.seats.filter(s => s.human && !s.left && s.aid);
-    let ok = {};
+    let ok = {}, rank = {};
+    const ranked = r.seats.filter(s => s.human && s.aid);
+    if (!r.test && ranked.length >= 2) {           // 사람 2명 이상 판만 랭킹 (중간에 나가면 패배 점수)
+      try {
+        const st = this.env.BRAWL.get(this.env.BRAWL.idFromName("lobby"));
+        const rr = await st.fetch(new Request("https://internal/internal/brawl/rank", { method: "POST",
+          body: JSON.stringify({ list: ranked.map(s => {
+            const pl = b.players[s.idx];
+            const resv = s.left ? "left" : res.winner === null ? "draw" : res.winner === pl.team ? "win" : "lose";
+            return { aid: s.aid, nick: s.nick, res: resv, mvp: !!(mvpU && mvpU.pl === pl), cap: !!capKiller[1 - pl.team] };
+          }) }) }));
+        rank = (await rr.json()).rank || {};
+      } catch (e) { rank = {}; }
+    }
     if (!r.test && humans.length) {
       try {
         const st = this.env.BRAWL.get(this.env.BRAWL.idFromName("lobby"));
@@ -229,7 +288,8 @@ export class BrawlHall extends DurableObject {
           if (capKiller[1 - pl.team]) reward.ammo += REWARD.capkill.ammo;
         } else rwhy = `오늘 보상은 ${DAILY}판까지 받았어요`;
       } else if (s.left) rwhy = "중간에 나가서 보상이 없어요";
-      send(s.ws, { t: "result", ...res, me: s.idx, team: pl.team, win, draw, mvp_name: mvpU ? [mvpU.pl.name, mvpU.name, Math.floor(mvpU.dmg)] : null, reward, rwhy });
+      send(s.ws, { t: "result", ...res, me: s.idx, team: pl.team, win, draw, mvp_name: mvpU ? [mvpU.pl.name, mvpU.name, Math.floor(mvpU.dmg)] : null, reward, rwhy,
+        rank: (s.aid && rank[s.aid]) || null });
     }
   }
 }

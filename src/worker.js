@@ -593,6 +593,7 @@ export class Community extends DurableObject {
         ...(Number.isFinite(+d.ai) && +d.ai > 0 ? { ai: Math.max(0.6, Math.min(2.5, +d.ai)) } : {}),
         ...(Number.isFinite(+d.hk) && +d.hk > 0 ? { hk: Math.max(0.5, Math.min(1.6, +d.hk)) } : {}),
         ...(CLADES.includes(d.clade) ? { clade: d.clade } : {}),
+        ...(Array.isArray(d.passives) ? { passives: d.passives.slice(0, 2).filter(p => p && /^[a-z_]{2,20}$/.test(p.id)).map(p => ({ id: p.id, q: Math.max(0, Math.min(100, p.q | 0)) })) } : {}),
       })).filter(d => /^[a-z0-9_]+$/.test(d.kind));
       for (const d of team) {                               // 공속으로 얻는 1초당 피해는 최대 +45% (게임: 재능 ×1.15 · 장비 +20% = 1.38 에 여유)
         const ai = d.ai || 1.3, hk = d.hk || 1;

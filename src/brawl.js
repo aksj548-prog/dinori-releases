@@ -29,6 +29,23 @@ function matchup(a, b) {           // 대난투 상성 (약하게)
 }
 const hyp = Math.hypot;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const SUB_OF = Object.fromEntries(DATA.species.map(r => [r[0], r[4]]));
+const TOP = new Set(DATA.top);
+const POOL = {};
+for (const [pid, [sub]] of Object.entries(DATA.passives)) (POOL[sub] = POOL[sub] || []).push(pid);
+// 패시브 [{id, q}] → {id: 수치} — 서버 표로만 계산 (게임이 보낸 수치는 안 믿음)
+function passiveValues(kind, list) {
+  const sub = SUB_OF[kind] || DATA.sp_sub[kind] || "";
+  const out = {};
+  for (const p of (Array.isArray(list) ? list : []).slice(0, 2)) {
+    const row = p && DATA.passives[p.id];
+    if (!row || row[0] !== sub || out[p.id] !== undefined) continue;
+    const q = clamp(Number.isFinite(+p.q) ? +p.q : 50, 0, 100);
+    const k = TOP.has(kind) ? DATA.top_k : 1;
+    out[p.id] = (row[1] + (row[2] - row[1]) * q / 100) * k;
+  }
+  return out;
+}
 
 // 게임이 보낸 공룡 한 마리 → 서버가 믿는 값으로 자름
 export function cleanUnit(d) {
@@ -43,6 +60,7 @@ export function cleanUnit(d) {
     hp: num(d.hp, 1, 5e7, 1), atk: num(d.atk, 1, 5e7, 1), df: num(d.df, 1, 5e7, 1),
     crit: num(d.crit, 0, 0.6, 0.08), aint: num(d.aint, 0.4, 3.0, CLADE_INT[clade]), hk: num(d.hk, 0.5, 1.6, 1),
     power: num(d.power, 0, 5e9, 0), rating: num(d.rating, 0, 5e9, 0), skill: sk ? sk[slv - 1] : null,
+    pv: passiveValues(kind, d.passives),
   };
 }
 
@@ -52,12 +70,14 @@ export function botUnits(R, template, scale) {
   for (const t of template) {
     const sp = R() < 0.3 && DATA.botsp.length;
     const pool = sp ? DATA.botsp : DATA.species;
-    const [kind, name, clade, ratio] = pool[Math.floor(R() * pool.length)];
+    const [kind, name, clade, ratio, sub] = pool[Math.floor(R() * pool.length)];
+    const ps = POOL[sub] || [];
+    const pv = ps.length ? passiveValues(kind, [{ id: ps[Math.floor(R() * ps.length)], q: 20 + Math.floor(R() * 61) }]) : {};
     const k = scale * (0.92 + R() * 0.16);
     out.push({
       kind, name, clade, hp: t.hp * k, atk: t.atk * k, df: t.df * k, crit: 0.08,
       aint: (CLADE_INT[clade] || 1.25) * ratio, hk: ratio, power: t.power * k, rating: t.rating * k,
-      skill: sp && DATA.skills[kind] ? DATA.skills[kind][0] : null, bot: true,
+      skill: sp && DATA.skills[kind] ? DATA.skills[kind][0] : null, bot: true, pv,
     });
   }
   return out;
@@ -120,6 +140,7 @@ export class Brawl {
               cd: 0.5, ccd: (CLADE_CD[d.clade] || 99) * 0.5, skill: d.skill, scd: d.skill ? d.skill.cd * 0.5 : 0,
               tgt: null, alive: true, capt: false, stun: 0, inv: 0, fx: {}, revived: false, kills: 0, dmg: 0, taken: 0,
               face: team === 0 ? 1 : -1, anim: 0, flee: 0, power: d.power, special: !!d.skill,
+              pv: d.pv || {}, ph: 0, pused: new Set(), pt: 0, pdodge: 0,
               x: team === 0 ? line : W - line, y: cy + (j - (group.length - 1) / 2) * 110 };
             p.units.push(u); this.units.push(u);
           });
@@ -148,6 +169,7 @@ export class Brawl {
 
   step(dt = TICK) {
     if (this.over) return;
+    if (this.t === 0) this.pStart();
     this.t += dt;
     this.effects = this.effects.filter(fx => this.t - fx[0] < EFFECT_DUR[fx[1]]);
     for (const p of this.players) {
@@ -158,14 +180,16 @@ export class Brawl {
     const alive = this.units.filter(u => u.alive);
     for (const u of alive) {
       for (const k of Object.keys(u.fx)) {
-        u.fx[k][0] -= dt;
+        u.fx[k][0] -= dt * (1 + (["weaken", "vuln", "dot"].includes(k) ? (u.pv.adaptive || 0) : 0));
         if (k === "dot" && u.fx[k][0] > 0) this.hit(u, u.fx[k][1] * dt, null, false, false, true);
         if (u.fx[k][0] <= 0) delete u.fx[k];
       }
       u.stun = Math.max(0, u.stun - dt); u.inv = Math.max(0, u.inv - dt);
       u.anim = Math.max(0, u.anim - dt); u.flee = Math.max(0, u.flee - dt);
       if (!u.alive) continue;
-      u.cd -= dt * (this.capt_dead[u.team] ? CAPT_PENALTY : 1); u.ccd -= dt; u.scd -= dt;
+      u.cd -= dt * (this.capt_dead[u.team] ? CAPT_PENALTY : 1) * (1 + this.f(u, "haste") + (u.hp >= u.mx * 0.7 ? (u.pv.young_herd || 0) : 0));
+      u.ccd -= dt; u.scd -= dt;
+      this.pTick(u, dt);
       if (u.stun > 0) continue;
       this.think(u, alive, dt);
     }
@@ -266,7 +290,7 @@ export class Brawl {
     for (const o of alive) if (o.tgt && o.team === u.team) cnt[o.tgt.uid] = (cnt[o.tgt.uid] || 0) + 1;
     const score = (o) => {
       const d = this.dist(u, o);
-      let s = d + ((cnt[o.uid] || 0) >= 4 && !o.capt ? 300 : 0);
+      let s = d + ((cnt[o.uid] || 0) >= 4 && !o.capt ? 300 : 0) + 400 * (o.pv.small_body || 0);
       if (u.clade === "수각류" && d < 450) s -= (1 - o.hp / o.mx) * 300;
       return s;
     };
@@ -283,8 +307,12 @@ export class Brawl {
     if (u.cd <= 0) {
       u.cd = u.aint * (0.93 + this.R() * 0.14);
       u.anim = 0.35;
-      const [dmg, crit] = this.damage(u.atk * (1 + this.f(u, "buff")) * (1 - this.f(u, "weaken")), this.effDf(o), u.crit);
-      this.hit(o, dmg * u.hk, u, crit, true);
+      const [dmg0, crit] = this.damage(u.atk * (1 + this.f(u, "buff")) * (1 - this.f(u, "weaken")), this.effDf(o) * this.pDf(u, o), u.crit);
+      const dmg = dmg0 * u.hk * this.pMult(u, o, crit);
+      this.basic = true;
+      this.hit(o, dmg, u, crit, true);
+      this.basic = false;
+      this.pOnHit(u, o, dmg);
     }
   }
 
@@ -349,7 +377,11 @@ export class Brawl {
     if (!o.alive || o.inv > 0) return;
     if (!pure) {
       if (this.f(o, "dodge") > 0 && this.R() < 0.85) return;
-      if (src) dmg *= matchup(src.clade, o.clade);
+      if (src) {
+        dmg *= matchup(src.clade, o.clade);
+        dmg = this.pTaken(o, src, dmg, crit);
+        if (dmg === null) return;
+      }
       dmg *= 1 + this.f(o, "vuln");
       dmg *= 1 - Math.min(0.6, this.f(o, "guard"));
     }
@@ -357,17 +389,19 @@ export class Brawl {
     if (!pure && dmg > 0) this.effect(crit ? "crit" : "hit", o);
     if (src) {
       src.dmg += dmg;
-      const rf = this.f(o, "reflect") + (o.clade === "장순류" && melee ? 0.2 : 0);
+      const rf = this.f(o, "reflect") + (o.clade === "장순류" && melee ? 0.2 : 0) + (melee ? (o.pv.plate_counter || 0) : 0);
       if (rf > 0 && melee && src.alive) {
         src.hp -= dmg * rf; o.dmg += dmg * rf;
         if (src.hp <= 0) this.die(src, o);
       }
     }
+    if (o.hp <= 0 && this.pNurture(o)) return;
     if (o.hp <= 0) this.die(o, src);
   }
 
   heal(o, amt) {
     if (!o.alive) return;
+    amt *= 1 + (o.pv.omnivore || 0) + this.pNearMax(o, "herd_warmth", 600);
     if (o.hp < o.mx && amt > 0) this.effect("heal", o);
     o.hp = Math.min(o.mx, o.hp + amt);
   }
@@ -376,6 +410,8 @@ export class Brawl {
     if (!o.alive) return;
     o.alive = false; o.hp = 0; o.tgt = null;
     this.effect("ko", o);
+    const al = this.pNearMax(o, "alarm_call", 900);
+    if (al) for (const a of this.near(o, 900, false)) if (this.f(a, "haste") < al) a.fx.haste = [5.0, al];
     const foe = 1 - o.team;
     if (o.capt) { this.score[foe] += 10; this.capt_dead[o.team] = true; }
     else { this.score[foe] += o.revived ? 0.5 : 1.0; this.fossils.push({ u: o, t: 0, brk: 0, ch: null, fossil: true }); }
@@ -401,7 +437,7 @@ export class Brawl {
       u.x += (o.x - u.x) / dd * (d - 90); u.y += (o.y - u.y) / dd * (d - 90);
       u.anim = 0.5;
       this.hit(o, this.damage(u.atk * 1.2, this.effDf(o), 0)[0], u, false, true);
-      o.stun = Math.max(o.stun, 0.5);
+      this.doStun(u, o, 0.5);
       return true;
     }
     if (c === "조각류") {
@@ -412,7 +448,7 @@ export class Brawl {
     if (c === "후두류" && d <= MELEE + 20) {
       u.ccd = CLADE_CD[c]; u.anim = 0.45;
       this.hit(o, this.damage(u.atk, this.effDf(o), 0)[0], u, false, true);
-      o.stun = Math.max(o.stun, 0.8);
+      this.doStun(u, o, 0.8);
       return true;
     }
     return false;
@@ -424,6 +460,10 @@ export class Brawl {
   }
 
   cast(u, o) {
+    this.skilling = true;
+    try { this._cast(u, o); } finally { this.skilling = false; }
+  }
+  _cast(u, o) {
     const sk = u.skill;
     u.scd = sk.cd; u.anim = 0.6;
     for (const e of sk.fx) {
@@ -434,7 +474,7 @@ export class Brawl {
       else if (t === "dot" || t === "dot_all") { for (const f of (t === "dot" ? [o] : this.near(u, 400, true, o))) if (f.alive) f.fx.dot = [e[1], u.atk * e[2] / Math.max(1, e[1]) * 2]; }
       else if (t === "weaken") { for (const f of this.near(u, SKILL_R)) f.fx.weaken = [e[1], e[2]]; }
       else if (t === "vuln" || t === "vuln_all") { for (const f of (t === "vuln" ? [o] : this.near(u, SKILL_R, true, o))) f.fx.vuln = [e[1], e[2]]; }
-      else if (t === "stun") o.stun = Math.max(o.stun, e[1]);
+      else if (t === "stun") this.doStun(u, o, e[1]);
       else if (t === "guard" || t === "reflect" || t === "buff") { for (const a of this.near(u, SKILL_R, false)) { a.fx[t] = [e[1], e[2]]; this.effect(t === "guard" ? "guard" : "buff", a); } }
       else if (t === "heal") { for (const a of this.near(u, SKILL_R, false)) this.heal(a, a.mx * e[1]); }
       else if (t === "dodge") { for (const a of this.near(u, SKILL_R, false)) a.fx.dodge = [e[1], 1.0]; }
@@ -453,7 +493,7 @@ export class Brawl {
         f.ch += dt;
         if (f.brk >= BREAK_T) { u.pl.revive_left += 1; this.ev({ k: "rv_fail", p: u.pl.idx }); continue; }
         if (f.ch >= REVIVE_T) {
-          u.alive = true; u.hp = u.mx * REVIVE_HP; u.inv = REVIVE_INV; u.revived = true;
+          u.alive = true; u.hp = u.mx * (REVIVE_HP + (u.pv.long_legs || 0)); u.inv = REVIVE_INV; u.revived = true; u.ph = 0;
           this.effect("heal", u); u.cd = 0.5; u.stun = 0; u.fx = {};
           if (u.skill) u.scd = u.skill.cd;
           this.ev({ k: "revive", u: u.uid });
@@ -464,6 +504,84 @@ export class Brawl {
     }
     this.fossils = keep;
   }
+  // ── 패시브 (brawl.py 와 같은 이름 · 같은 규칙) ──
+  pNearMax(u, pid, r) {
+    let m = 0;
+    for (const a of this.units) if (a.alive && a.team === u.team && hyp(a.x - u.x, a.y - u.y) < r) m = Math.max(m, a.pv[pid] || 0);
+    return m;
+  }
+  pStart() {
+    for (const team of [0, 1]) {
+      const v = Math.max(0, ...this.units.filter(u => u.team === team).map(u => u.pv.roar || 0));
+      if (v) for (const o of this.units) if (o.team !== team && this.f(o, "weaken") < v) o.fx.weaken = [5.0, v];
+    }
+  }
+  pDf(u, o) {
+    let k = 1;
+    if (o.clade === "용각류" || o.clade === "장순류") k += this.pNearMax(o, "vigilance", 600);
+    let hs = 0;
+    for (const a of this.units) if (a.alive && a.team === o.team && hyp(a.x - o.x, a.y - o.y) < 600) hs += a.pv.herd_shield || 0;
+    k += Math.min(0.15, hs);
+    if (o.pv.phalanx) {
+      const n = this.units.filter(a => a.alive && a !== o && a.team === o.team && a.clade === "각룡류" && hyp(a.x - o.x, a.y - o.y) < 600).length;
+      k += o.pv.phalanx * Math.min(4, n);
+    }
+    return k * (1 - (u.pv.hard_beak || 0));
+  }
+  pMult(u, o, crit) {
+    const pv = u.pv;
+    let add = 0;
+    if (o.hp < o.mx * 0.5) add += pv.blood_scent || 0;
+    if (pv.pack_hunt) add += pv.pack_hunt * Math.min(3, this.units.filter(a => a.alive && a !== u && a.team === u.team && a.tgt === o).length);
+    if (pv.duel && this.units.filter(a => a.alive && a.team !== u.team && hyp(a.x - u.x, a.y - u.y) < 400).length === 1) add += pv.duel;
+    if (pv.thumb_spike && u.ph === 0) add += pv.thumb_spike;
+    let k = 1 + add;
+    if (crit && pv.bite_force) k *= (1.6 + pv.bite_force) / 1.6;
+    return k;
+  }
+  pOnHit(u, o, dmg) {
+    const first = u.ph === 0;
+    u.ph += 1;
+    const pv = u.pv;
+    if (pv.tail_spike && o.alive && this.f(o, "dot") < u.atk * pv.tail_spike) o.fx.dot = [3.0, u.atk * pv.tail_spike];
+    if (pv.club_tail && o.alive && this.R() < pv.club_tail) this.doStun(u, o, 0.6, true);
+    if (pv.horn_charge && first && o.alive) this.doStun(u, o, pv.horn_charge, true);
+    if (pv.strong_teeth) this.heal(u, dmg * pv.strong_teeth);
+    if (pv.tail_whip && u.ph % 3 === 0) for (const f of this.near(u, 170, true)) if (f !== o) this.hit(f, this.damage(u.atk * pv.tail_whip, this.effDf(f), 0)[0], u);
+  }
+  pTaken(o, src, dmg, crit) {
+    const pv = o.pv;
+    const dodge = (pv.quick_feet || 0) + (o.pdodge > 0 ? 0.5 : 0);
+    if (dodge && this.R() < dodge) return null;
+    let k = 1 - (pv.frill_threat || 0);
+    if (o.hp < o.mx * 0.3) k -= pv.easygoing || 0;
+    if (crit) k -= Math.max(pv.curl_up || 0, pv.thick_skull || 0);
+    if (this.skilling) {
+      if (pv.wary && !o.pused.has("wary")) { o.pused.add("wary"); k -= pv.wary; }
+      k -= (pv.insulation || 0) / 3;
+    }
+    return dmg * Math.max(0.2, k);
+  }
+  pNurture(o) {
+    for (const a of this.units) {
+      if (a.alive && a !== o && a.team === o.team && a.pv.nurture && !a.pused.has("nurture") && hyp(a.x - o.x, a.y - o.y) < 600) {
+        a.pused.add("nurture"); o.hp = o.mx * a.pv.nurture; return true;
+      }
+    }
+    return false;
+  }
+  doStun(src, o, t, passive = false) {
+    if (src) t *= 1 + (src.pv.head_practice || 0);
+    t *= 1 - Math.min(0.8, (o.pv.sturdy_legs || 0) + (o.pv.burrow || 0));
+    if (passive && o.capt) t *= DATA.boss_stun;
+    o.stun = Math.max(o.stun, t);
+  }
+  pTick(u, dt) {
+    u.pdodge = Math.max(0, u.pdodge - dt);
+    if (u.pv.ruminate) { u.pt += dt; if (u.pt >= 5.0) { u.pt = 0; this.heal(u, u.mx * u.pv.ruminate); } }
+    if (u.pv.quick_escape && !u.pused.has("escape") && u.hp < u.mx * 0.25) { u.pused.add("escape"); u.pdodge = u.pv.quick_escape; }
+  }
+
   canRevive(pl, f) {
     return pl.revive_left > 0 && !this.ot && f.ch === null && f.u.pl === pl && !f.u.revived && f.t < FOSSIL_LIFE && !this.over;
   }
