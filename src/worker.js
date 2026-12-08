@@ -48,9 +48,18 @@ function rng(seed) {
   return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
 }
 const AGG = { tank: 6, bal: 2.5, dps: 1 };
+// v1.0.54 상성 (대난투 · 온라인 대결은 약하게 ×1.15 / ×0.87) — 앞이 뒤에 강함, 각룡류 → 수각류
+const CLADES = ["수각류", "조각류", "용각류", "장순류", "후두류", "각룡류"];
+function matchup(a, b) {
+  const i = CLADES.indexOf(a), j = CLADES.indexOf(b);
+  if (i < 0 || j < 0) return 1;
+  return (i + 1) % 6 === j ? 1.15 : (j + 1) % 6 === i ? 0.87 : 1;
+}
 function simBattle(A, B, seed) {
   const R = rng(seed);
-  const mk = (t, side) => t.map((d, i) => ({ side, i, mx: d.hp, hp: d.hp, atk: d.atk, df: d.df, role: d.role || "bal", cd: 0.4 + R() * 0.6 }));
+  // ai: 공격 간격(초, 예전 팀은 1.3) · hk: 종 기준 한 방 보정 = (종 기준 간격 ÷ 1.3)^0.96 (게임이 계산해 올림) · clade: 분류군
+  const mk = (t, side) => t.map((d, i) => ({ side, i, mx: d.hp, hp: d.hp, atk: d.atk, df: d.df, role: d.role || "bal", cd: 0.4 + R() * 0.6,
+    ai: d.ai || 1.3, hk: d.hk || 1, clade: d.clade || "" }));
   const S = [mk(A, 0), mk(B, 1)];
   let t = 0;
   const live = (s) => S[s].filter(u => u.hp > 0);
@@ -66,10 +75,10 @@ function simBattle(A, B, seed) {
       const soft = foes.filter(f => f.role !== "tank"), weak = soft.filter(f => f.hp < f.mx * 0.7);
       if (R() >= 0.75 && (weak.length || (soft.length && R() < 0.4))) tg = (weak.length ? weak : soft).reduce((a, b) => (a.hp / a.mx <= b.hp / b.mx ? a : b));
       else { const w = foes.map(f => AGG[f.role] || 1), sum = w.reduce((a, b) => a + b, 0); let x = R() * sum; tg = foes[foes.length - 1]; for (let k = 0; k < foes.length; k++) { x -= w[k]; if (x <= 0) { tg = foes[k]; break; } } }
-      let dmg = u.atk * u.atk / (u.atk + tg.df) * (0.98 + R() * 0.04);
+      let dmg = u.atk * u.atk / (u.atk + tg.df) * (0.98 + R() * 0.04) * u.hk * matchup(u.clade, tg.clade);
       if (R() < 0.08) dmg *= 1.6;
       tg.hp -= Math.max(1, Math.floor(dmg));
-      u.cd = 1.1 + R() * 0.4;
+      u.cd += u.ai * (0.85 + R() * 0.3);     // 남은 시간 이어서 (0.1초 칸 반올림으로 빠른 공룡이 손해 보지 않게)
     }
   }
   const rate = (s) => S[s].reduce((a, u) => a + Math.max(0, u.hp), 0) / Math.max(1, S[s].reduce((a, u) => a + u.mx, 0));
@@ -573,7 +582,16 @@ export class Community extends DurableObject {
         grade: ["C", "B", "A", "S", "SS"].includes(d.grade) ? d.grade : "C", shiny: !!d.shiny,
         hp: Math.max(1, Math.min(P.statMax, d.hp | 0)), atk: Math.max(1, Math.min(P.statMax, d.atk | 0)),
         df: Math.max(1, Math.min(P.statMax, d.df | 0)), role: ["tank", "bal", "dps"].includes(d.role) ? d.role : "bal",
+        slv: Math.max(1, Math.min(5, d.slv | 0 || 1)),
+        // v1.0.54 공격 속도 · 상성 (예전 게임이 올린 팀엔 없음 → 1.3초 · 보정 1 · 상성 없음)
+        ...(Number.isFinite(+d.ai) && +d.ai > 0 ? { ai: Math.max(0.6, Math.min(2.5, +d.ai)) } : {}),
+        ...(Number.isFinite(+d.hk) && +d.hk > 0 ? { hk: Math.max(0.5, Math.min(1.6, +d.hk)) } : {}),
+        ...(CLADES.includes(d.clade) ? { clade: d.clade } : {}),
       })).filter(d => /^[a-z0-9_]+$/.test(d.kind));
+      for (const d of team) {                               // 공속으로 얻는 1초당 피해는 최대 +30% (게임 상한 +20% · 재능 +5% 에 여유)
+        const ai = d.ai || 1.3, hk = d.hk || 1;
+        if (hk * 1.3 / ai > 1.3) d.hk = ai;
+      }
       if (!team.length) return json({ error: "올릴 공룡이 없어요" }, 400);
       const power = team.reduce((a, d) => a + Math.floor(d.hp * 0.5 + d.atk * 3 + d.df * 2), 0);
       const ac = await this.acctInfo(body);
