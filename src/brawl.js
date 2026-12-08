@@ -3,7 +3,8 @@
 import DATA from "./brawl_data.json";
 
 export const W = 9600, H = 3000, ROW_H = 600, TICK = 0.1, TIME = 300, OT_TIME = 60;
-const HP_X = 2.5, CAPT_HP = 5.0, CAPT_DF = 2.0, CAPT_ATK = 0.2, CAPT_PENALTY = 0.75;
+const HP_X = 2.5, CAPT_HP = 5.0, CAPT_DF = 2.0, CAPT_ATK = 0.35, CAPT_PENALTY = 0.75;   // 12/08 대장 공격 0.2 → 0.35
+const CAPT_GUARD_X = 1700, CAPT_CHARGE_R = 1400;   // 12/08 대장도 맡은 사람 명령을 따름 (보호 = 자기 진영 · 돌격 = 먼저 달려듦)
 const AURA_R = 600, AURA_DF = 1.10, CAPT_SAFE_X = 1250, MOVE = 130 * 1.2, BODY_R = 46, MELEE = 130;
 const HILL = [W / 2, H / 2, 450], HILL_TICK = 10.0;
 const FOSSIL_LIFE = 15.0, REVIVE_T = 2.0, REVIVE_HP = 0.40, REVIVE_INV = 2.0, BREAK_R = 130, BREAK_T = 3.0;
@@ -278,6 +279,15 @@ export class Brawl {
     }
     let target = p.focus && !p.focus.fossil && p.focus.alive ? p.focus : null;
     if (!target && p.cmd === "captain") target = this.enemyCaptain(u.team);
+    if (!p.ai && !target) {
+      if (p.cmd === "guard") {
+        const gx = u.team === 0 ? CAPT_GUARD_X : W - CAPT_GUARD_X;
+        if (distance < 450) { u.tgt = nearest; this.fight(u, nearest, dt); }
+        else if (hyp(u.x - gx, u.y - H / 2) > 160) { u.tgt = null; this.move(u, gx, H / 2, dt); }
+        return;
+      }
+      if (p.cmd === "charge" && distance < CAPT_CHARGE_R) target = nearest;
+    }
     if (!target && distance < (nearby <= support + 2 ? 720 : 395)) target = nearest;
     u.tgt = target;
     if (target) { this.fight(u, target, dt); return; }
