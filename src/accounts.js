@@ -30,6 +30,14 @@ const PACKS = {
   enh_stone_5: { enh_stone: 50 }, enh_stone_16: { enh_stone: 160 }, enh_stone_55: { enh_stone: 550 },   // 지급량 10배 (가격 그대로)
   awaken_1: { awaken_stone: 1 }, phoenix_5: { phoenix_feather: 5 },      // 12/08 패시브 — 각성의 돌 1개 5,500원 · 봉황의 깃 5개 1,100원 (결제로만)
 };
+// 12/09 결제 검증 — 추가 기능 제품 ID → Microsoft Store ID (게임 제품 9NTSJZJK9D37 «다이노리 공룡 키우기»)
+const MS_GAME = "9NTSJZJK9D37";
+const STORE_IDS = {
+  crystal_3: "9PJ6BVC7K6CV", crystal_11: "9N287S1V48T6", crystal_35: "9PG4TB8Z0X17", crystal_120: "9PJMXNPZQ4KM", crystal_390: "9PD7T83BJ86T",
+  starter_pack: "9NQWG6FZ255G", sp_amber_3: "9P1M81C7KZ41", sp_amber_11: "9MVTWMDGBHF6", sp_amber_36: "9MTJXZ946GW2",
+  enh_stone_5: "9NG3HP71HFVW", enh_stone_16: "9P6CHJTFGGXX", enh_stone_55: "9NKCG3J8LVZP", awaken_1: "9NTP4F5BDSV6", phoenix_5: "9PP6NV2KPPP5",
+};
+const MS_AUD = "https://onestore.microsoft.com", MS_AUD_KEY = "https://onestore.microsoft.com/b2b/keys/create/collections";
 const COINS = ["crystal", "sp_amber", "enh_stone", "awaken_stone", "phoenix_feather"];
 const COIN_KO = { crystal: "멸종 결정", sp_amber: "특수 호박", enh_stone: "강화석", awaken_stone: "각성의 돌", phoenix_feather: "봉황의 깃" };
 // 대륙 원정 최종 난이도(멸종) 승리 → 멸종 결정 드랍 — 확률 · 하루 횟수 · 간격을 서버가 정해요 (게임 challenges.CONT_TOKEN_* 와 같게)
@@ -131,7 +139,8 @@ export class Accounts extends DurableObject {
       if (p === "/acct/wallet" && req.method === "GET") return json(this.wallet(a.aid));
       if (p === "/acct/wallet/migrate" && req.method === "POST") return this.migrate(a.aid, body);
       if (p === "/acct/wallet/spend" && req.method === "POST") return this.spend(a.aid, body);
-      if (p === "/acct/wallet/purchase" && req.method === "POST") return this.purchase(a.aid, body);
+      if (p === "/acct/wallet/purchase" && req.method === "POST") return await this.purchase(a.aid, body);
+      if (p === "/acct/wallet/ms_ticket" && req.method === "POST") return await this.msTicket(a.aid);
       if (p === "/acct/wallet/drop" && req.method === "POST") return this.drop(a.aid, body);
       if (p === "/acct/wallet/free" && req.method === "POST") return this.freeSummon(a.aid);
       if (p === "/acct/wallet/attend" && req.method === "POST") return this.attendPaid(a.aid, body);   // v1.0.50 현장 근무 일지 유료 칸   // v1.0.46 특수종 첫 소환 무료 (계정당 한 번)
@@ -363,7 +372,86 @@ export class Accounts extends DurableObject {
     return json({ ok: true, n, why, left: Math.max(0, cfg.day - won - (n ? 1 : 0)), ...this.wallet(aid) });
   }
 
-  purchase(aid, body) {         // 스토어 결제 지급 — 거래 번호(tx)마다 한 번만
+  // ── 12/09 Microsoft Store 결제 검증 ──
+  // 비밀 값(wrangler secret): MS_TENANT_ID · MS_CLIENT_ID · MS_CLIENT_SECRET — Entra ID 앱 (파트너 센터 › 제품 컬렉션 및 구입에 연결)
+  msReady() { return !!(this.env.MS_TENANT_ID && this.env.MS_CLIENT_ID && this.env.MS_CLIENT_SECRET); }
+
+  async msToken(resource) {
+    this.msTok = this.msTok || {};
+    const c = this.msTok[resource];
+    if (c && c.exp > Date.now() + 120000) return c.tok;
+    const r = await fetch(`https://login.microsoftonline.com/${this.env.MS_TENANT_ID}/oauth2/token`, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "client_credentials", client_id: this.env.MS_CLIENT_ID, client_secret: this.env.MS_CLIENT_SECRET, resource }),
+    }).then(x => x.json());
+    if (!r.access_token) throw new Error("ms token: " + (r.error || "?"));
+    this.msTok[resource] = { tok: r.access_token, exp: Date.now() + (Number(r.expires_in) || 3000) * 1000 };
+    return r.access_token;
+  }
+
+  async msTicket(aid) {          // 게임이 StoreContext.GetCustomerCollectionsIdAsync 에 넘길 표 (사용자 키 만들기용 · 서버용 토큰은 절대 안 내보냄)
+    if (!this.msReady()) return json({ error: "결제 확인 준비 중이에요" }, 503);
+    try { return json({ ticket: await this.msToken(MS_AUD_KEY), uid: aid }); }
+    catch (e) { return json({ error: "결제 서버와 연결하지 못했어요" }, 502); }
+  }
+
+  async msCall(path, body) {
+    const tok = await this.msToken(MS_AUD);
+    const r = await fetch("https://collections.mp.microsoft.com/v6.0/collections/" + path, {
+      method: "POST", headers: { authorization: "Bearer " + tok, "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const txt = await r.text();
+    let j = {}; try { j = txt ? JSON.parse(txt) : {}; } catch (e) { j = {}; }
+    return { status: r.status, body: j };
+  }
+
+  grantPack(aid, pid, ref) {
+    const pk = PACKS[pid];
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref LIKE ?", ref + "%").toArray().length) return false;
+    if (pk.once && this.wallet(aid).bought_once.includes(pid)) return false;
+    this.wallet(aid);
+    let i = 0;
+    for (const c of COINS) {
+      if (!pk[c]) continue;
+      this.sql.exec(`UPDATE wallet SET ${c}=${c}+? WHERE aid=?`, pk[c], aid);
+      this.sql.exec("INSERT INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)", i++ ? `${ref}:${c}` : ref, aid, c, pk[c], `buy:${pid}`, Date.now());
+    }
+    return true;
+  }
+
+  async purchase(aid, body) {    // 스토어 결제 지급 — 서버가 Microsoft Store 에 실제 구매를 확인하고, 지급 뒤 «사용 완료»(consume) 보고
+    const pid = String(body.pid || ""), key = String(body.key || "");
+    const pk = PACKS[pid], sid = STORE_IDS[pid];
+    if (!pk || !sid) return json({ error: "잘못된 구매 정보" }, 400);
+    if (!this.msReady()) {
+      if (this.env.IAP_TRUST !== "1") return json({ error: "결제 확인 준비 중이에요 — 결제는 아직 열리지 않았어요" }, 503);
+      return this.purchaseTrust(aid, body);      // 로컬 시험용 (실서버엔 IAP_TRUST 없음)
+    }
+    if (key.length < 40) return json({ error: "스토어 사용자 확인 정보가 없어요", need_key: true }, 400);
+    const ben = { identityType: "b2b", identityValue: key, localTicketReference: aid };
+    let q;
+    try { q = await this.msCall("query", { beneficiaries: [ben], productTypes: ["UnmanagedConsumable"], parentProductId: MS_GAME, validityType: "Valid", maxPageSize: 100 }); }
+    catch (e) { return json({ error: "결제 서버와 연결하지 못했어요 — 잠시 뒤 다시 지급돼요" }, 502); }
+    if (q.status === 401 || q.status === 403) return json({ error: "스토어 사용자 확인이 만료됐어요", need_key: true }, 400);
+    if (q.status !== 200) return json({ error: "결제 확인에 실패했어요 — 잠시 뒤 다시 지급돼요" }, 502);
+    const items = (q.body.items || []).filter(it => it.productId === sid && it.status === "Active");
+    if (!items.length) {
+      const done = this.sql.exec("SELECT 1 FROM wlog WHERE aid=? AND reason=? LIMIT 1", aid, `buy:${pid}`).toArray().length;
+      return done ? json({ ok: true, again: true, ...this.wallet(aid) }) : json({ error: "스토어에서 이 구매를 찾지 못했어요" }, 404);
+    }
+    let n = 0, again = 0;
+    for (const it of items) {                     // 지급 먼저 기록(ref = 스토어 거래 번호) → 그다음 consume (실패해도 ref 가 있어 두 번 지급 안 됨)
+      const ref = `buy:${pid}:${it.transactionId}`;
+      if (this.grantPack(aid, pid, ref)) n++; else again++;
+      try {
+        const c = await this.msCall("consume", { beneficiary: ben, itemId: it.itemId, trackingId: it.transactionId });
+        if (c.status !== 200) console.log("consume", pid, c.status, JSON.stringify(c.body).slice(0, 200));
+      } catch (e) { console.log("consume err", String(e)); }
+    }
+    return json({ ok: true, n, again: n === 0, consumed: true, ...this.wallet(aid) });
+  }
+
+  purchaseTrust(aid, body) {     // 예전 방식(검증 없음) — IAP_TRUST=1 로컬 시험에서만
     const pid = String(body.pid || ""), tx = String(body.tx || "");
     const pk = PACKS[pid];
     if (!pk || !/^[a-f0-9]{16,64}$/.test(tx)) return json({ error: "잘못된 구매 정보" }, 400);
