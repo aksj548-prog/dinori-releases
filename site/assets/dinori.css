@@ -97,6 +97,8 @@ h3 {font-size:19px;letter-spacing:-.025em}
 .download-inner {display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:20px;padding-block:31px}
 .download-inner img {width:96px;image-rendering:pixelated}
 .download-inner p {color:#ebdbb1;margin-top:5px}
+.download-inner .beta-link {grid-column:1/-1;text-align:right;font-size:.88em;margin:0}
+.download-inner .beta-link a {color:inherit;text-decoration:underline}
 .release-notes {grid-column:2/-1;border-top:1px solid #87947c;padding-top:12px}
 .release-notes p {white-space:pre-line}
 .site-footer {background:#27382a;color:#f4e8c8;font-size:12px;padding-block:24px}
