@@ -107,6 +107,17 @@ export class Accounts extends DurableObject {
         const r = this.sql.exec("SELECT nick FROM nicks WHERE aid=?", a.aid).toArray()[0];
         return json({ ok: true, aid: a.aid, nick: r ? r.nick : null });
       }
+      if (p === "/acct/ms_check") {   // 12/09 결제 검증 설정 확인 (비밀값·토큰은 내보내지 않고 성공 여부만)
+        if (!this.msReady()) return json({ ready: false });
+        const out = { ready: true };
+        try { await this.msToken(MS_AUD); out.token = true; } catch (e) { out.token = false; out.err = String(e.message || e).slice(0, 80); }
+        try { await this.msToken(MS_AUD_KEY); out.key_token = true; } catch (e) { out.key_token = false; }
+        if (out.token) {
+          try { const q = await this.msCall("query", { beneficiaries: [{ identityType: "b2b", identityValue: "x".repeat(60), localTicketReference: "check" }], productTypes: ["UnmanagedConsumable"] }); out.collections = q.status; }
+          catch (e) { out.collections = "err"; }
+        }
+        return json(out);
+      }
       if (p === "/auth/providers") return json({ steam: true, google: !!(this.env.GOOGLE_ID && this.env.GOOGLE_SECRET), naver: !!(this.env.NAVER_ID && this.env.NAVER_SECRET) });
       const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
       const a = await this.auth(req.method === "POST" ? body : Object.fromEntries(url.searchParams));
