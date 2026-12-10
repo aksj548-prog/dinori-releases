@@ -418,7 +418,7 @@ export class Accounts extends DurableObject {
 
   grantPack(aid, pid, ref) {
     const pk = PACKS[pid];
-    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref LIKE ?", ref + "%").toArray().length) return false;
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", ref).toArray().length) return false;   // 12/10 LIKE 는 스토어 거래 번호가 길어 «pattern too complex» → 첫 줄 ref 는 늘 그대로라 같음 비교
     if (pk.once && this.wallet(aid).bought_once.includes(pid)) return false;
     this.wallet(aid);
     let i = 0;
@@ -467,7 +467,7 @@ export class Accounts extends DurableObject {
     const pk = PACKS[pid];
     if (!pk || !/^[a-f0-9]{16,64}$/.test(tx)) return json({ error: "잘못된 구매 정보" }, 400);
     const ref = `buy:${pid}:${tx}`;
-    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref LIKE ?", `buy:${pid}:${tx}%`).toArray().length) return json({ ok: true, again: true, ...this.wallet(aid) });
+    if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", ref).toArray().length) return json({ ok: true, again: true, ...this.wallet(aid) });
     if (pk.once && this.wallet(aid).bought_once.includes(pid)) return json({ ok: true, again: true, once_used: true, ...this.wallet(aid) });
     this.wallet(aid);
     let i = 0;
