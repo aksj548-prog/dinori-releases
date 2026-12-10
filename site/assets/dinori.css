@@ -2,15 +2,16 @@
 :root {
   --ink:#302618; --muted:#685a44; --paper:#fff9e9; --cream:#f6e9ca; --line:#dfcfae;
   --green:#334938; --dark-green:#26392b; --gold:#f5ca69; --surface:#fffcf3;
-  --display:Galmuri11,"Malgun Gothic",sans-serif;
+  --display:"Jua","Pretendard Variable",Pretendard,"Malgun Gothic",sans-serif;
+  --body:"Pretendard Variable",Pretendard,system-ui,"Malgun Gothic",sans-serif;
 }
 * {box-sizing:border-box}
 html {scroll-behavior:smooth}
-body {margin:0;color:var(--ink);background:var(--paper);font:16px/1.65 system-ui,"Malgun Gothic",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+body {margin:0;color:var(--ink);background:var(--paper);font:16px/1.7 var(--body);letter-spacing:-.01em;word-break:keep-all;overflow-wrap:anywhere}
 a {color:inherit}
 img {max-width:100%;vertical-align:middle}
 h1,h2,h3,p,figure {margin:0}
-h1,h2,h3,.brand,.eyebrow {font-family:var(--display);line-height:1.25}
+h1,h2,h3,.brand,.eyebrow {font-family:var(--display);font-weight:400;line-height:1.25}
 h2 {font-size:clamp(24px,3vw,34px);letter-spacing:-.045em}
 h3 {font-size:19px;letter-spacing:-.025em}
 [hidden] {display:none!important}
@@ -603,3 +604,37 @@ body main.doc:has([id="summon"]) .table-scroll td:first-child {
 body main.doc figure.shot {margin:16px 0 22px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:8px;box-shadow:0 2px 0 #30261822}
 body main.doc figure.shot img {display:block;width:100%;height:auto;border-radius:8px}
 body main.doc figure.shot figcaption {margin:8px 4px 2px;font-size:.92em;line-height:1.55;color:var(--muted,#6b5a44)}
+
+/* ── 12/10 새 단장: 둘러보기 · 스크린샷 ── */
+h2 {letter-spacing:-.02em}
+.launch-copy h1 {font-weight:400;letter-spacing:-.03em}
+.button {font-family:var(--display);font-weight:400;font-size:17px}
+.tour .section-head {margin-bottom:10px}
+.tour-row {display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(22px,4vw,54px);align-items:center;padding-block:clamp(22px,3.5vw,40px);border-bottom:1px dashed var(--line)}
+.tour-row:last-child {border-bottom:0}
+.tour-row.flip .tour-shot {order:2}
+.tour-shot {margin:0;border-radius:14px;overflow:hidden;box-shadow:0 14px 34px #1a2a1f26,0 0 0 1px #00000014;background:#2b1a0d;transition:transform .2s}
+.tour-shot:hover {transform:translateY(-3px) rotate(-.3deg)}
+.tour-shot img {display:block;width:100%;height:auto}
+.tour-shot.wide {align-self:center}
+.tour-copy h3 {font-size:clamp(22px,2.4vw,30px);margin:6px 0 10px}
+.tour-copy p {color:var(--muted);font-size:17px;max-width:32ch}
+.tour-no {display:inline-block;font-family:var(--display);font-size:15px;color:#fff;background:#d9822b;border-radius:999px;padding:2px 12px}
+.tour-copy .more {display:inline-block;margin-top:12px;font-weight:700;color:#a3561b;text-decoration:none}
+.tour-copy .more:hover {text-decoration:underline;text-underline-offset:4px}
+.gallery-band {background:#efe4c6}
+.gallery {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:18px}
+.gallery a {position:relative;display:block;border-radius:12px;overflow:hidden;box-shadow:0 8px 20px #1a2a1f1f;background:#2b1a0d;text-decoration:none}
+.gallery img {display:block;width:100%;height:auto;aspect-ratio:1240/760;object-fit:cover;transition:transform .25s}
+.gallery a:hover img {transform:scale(1.05)}
+.gallery span {position:absolute;left:8px;bottom:8px;background:#fff9e9ee;color:var(--ink);font-family:var(--display);font-size:15px;padding:3px 10px;border-radius:999px}
+.lightbox {border:0;padding:0;background:transparent;max-width:min(1240px,94vw)}
+.lightbox::backdrop {background:#0c1a12d9}
+.lightbox img {display:block;width:100%;height:auto;border-radius:12px;box-shadow:0 20px 60px #0008}
+.lightbox form {position:absolute;right:8px;top:8px}
+.lightbox button {width:40px;height:40px;border-radius:50%;border:0;background:#fff9e9;font-size:18px;cursor:pointer}
+@media (max-width:820px){
+  .tour-row,.tour-row.flip {grid-template-columns:1fr}
+  .tour-row.flip .tour-shot {order:0}
+  .gallery {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
