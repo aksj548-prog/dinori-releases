@@ -2,6 +2,7 @@
 // Cloudflare Worker + Durable Object(SQLite) 하나에 모두 저장. 추가 설정(D1·R2) 없이 동작.
 import { DurableObject } from "cloudflare:workers";
 export { BrawlHall } from "./brawl_hall.js";
+export { ClashHallDO } from "./clash_do.js";
 export { Accounts } from "./accounts.js";
 
 const LIMITS = {
@@ -107,6 +108,8 @@ export default {
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
     if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/"))     // 계정 연동 · 클라우드 저장
       return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
+    if (url.pathname.startsWith("/api/clash/"))                          // 대격돌 실유저 매칭 (로비·방 하나로 — 락스텝 중계)
+      return env.CLASH_HALL.get(env.CLASH_HALL.idFromName("main")).fetch(req);
     if (url.pathname.startsWith("/api/brawl/")) {                        // 대난투극 온라인 (로비 하나 · 판마다 방 하나)
       const m = url.pathname.match(/^\/api\/brawl\/room\/([0-9a-f]{24})$/);
       const name = m ? "room:" + m[1] : "lobby";
