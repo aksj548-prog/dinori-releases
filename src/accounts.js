@@ -3,6 +3,8 @@
 // · 게임: 세션 번호를 만들어 브라우저로 /api/auth/start 를 열고 → /api/auth/poll 로 결과(계정 번호·토큰)를 받아감
 // · 저장: /api/acct/save (게임이 zlib+base64 로 압축한 세이브) — 계정마다 최신 1개 + 직전 1개
 import { DurableObject } from "cloudflare:workers";
+import { opsInit, opsFetch, suspendedInfo, COIN_CAP } from "./ops.js";
+import { mailInit, mailOps, mailUserExtra, mailAcct } from "./mail.js";   // 운영자 도구 (로그인 · 권한 · 감사 · 유저 조회 · 지급 · 제재)
 
 const json = (d, s = 200) => new Response(JSON.stringify(d), {
   status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
@@ -80,12 +82,15 @@ export class Accounts extends DurableObject {
     try { this.sql.exec("ALTER TABLE wallet ADD COLUMN enh_stone INTEGER DEFAULT 0"); } catch (e) { /* 이미 있음 */ }
     for (const c of ["awaken_stone", "phoenix_feather"]) { try { this.sql.exec(`ALTER TABLE wallet ADD COLUMN ${c} INTEGER DEFAULT 0`); } catch (e) { /* 이미 있음 */ } }
     this.last = new Map();
+    opsInit(this);
+    mailInit(this);
   }
 
   async fetch(req) {
     const url = new URL(req.url);
     const p = url.pathname.replace(/^\/api/, "");
     try {
+      if (p.startsWith("/ops/")) return await opsFetch(this, req, url, this.opsCtx());
       if (p === "/auth/start") return this.start(url);
       let r;
       if ((r = p.match(/^\/auth\/cb\/(steam|google|naver)$/))) return this.callback(r[1], url, req);
@@ -104,6 +109,7 @@ export class Accounts extends DurableObject {
         const b = await req.json().catch(() => ({}));
         const a = await this.auth(b);
         if (!a) return json({ ok: false, nick: null });
+        if (suspendedInfo(this, a.aid)) return json({ ok: false, nick: null, suspended: true });   // 운영자가 제재한 계정은 온라인 기능(대결 · 랭킹)을 못 써요
         const r = this.sql.exec("SELECT nick FROM nicks WHERE aid=?", a.aid).toArray()[0];
         return json({ ok: true, aid: a.aid, nick: r ? r.nick : null });
       }
@@ -147,6 +153,7 @@ export class Accounts extends DurableObject {
         this.sql.exec("INSERT INTO nicks(low,aid,nick,created) VALUES(?,?,?,?)", n.toLowerCase(), a.aid, n, Date.now());
         return this.me(a);
       }
+      if (p === "/acct/mail" || p === "/acct/mail/claim" || p === "/acct/mail/ack") return mailAcct(this, a.aid, p, body, COINS);   // 운영자가 보낸 우편함
       if (p === "/acct/wallet" && req.method === "GET") return json(this.wallet(a.aid));
       if (p === "/acct/wallet/migrate" && req.method === "POST") return this.migrate(a.aid, body);
       if (p === "/acct/wallet/spend" && req.method === "POST") return this.spend(a.aid, body);
@@ -276,7 +283,20 @@ export class Accounts extends DurableObject {
     const sv = this.sql.exec("SELECT slot, meta, created, LENGTH(data) n FROM saves WHERE aid=? ORDER BY slot", a.aid).toArray()
       .map(x => ({ slot: x.slot, meta: JSON.parse(x.meta || "{}"), created: x.created, size: x.n }));
     const nk = this.sql.exec("SELECT nick FROM nicks WHERE aid=?", a.aid).toArray()[0];
-    return json({ aid: a.aid, providers: ids.map(x => x.provider), saves: sv, nick: nk ? nk.nick : null });
+    const sp = suspendedInfo(this, a.aid);
+    return json({ aid: a.aid, providers: ids.map(x => x.provider), saves: sv, nick: nk ? nk.nick : null, suspended: sp ? { until: sp.until, reason: sp.reason } : null });
+  }
+
+  // 운영자 도구가 쓰는 도우미 (순환 import 를 피해 여기서 넘겨 줌)
+  opsCtx() {
+    return {
+      COINS, COIN_KO, nickBad,
+      userExtra: mailUserExtra,
+      extra: (A, S, p, req, body, q, need, deny, ip) => mailOps(A, S, p, req, body, q, need, deny, ip, { COINS, COIN_KO }, COIN_CAP),      community: async (method, path, body) => {                      // 커뮤니티 서버(글 · 댓글 · 채팅 · 차단) — 이 호출만 x-ops-internal 을 달 수 있음 (밖에서 오는 요청은 worker.js 가 이 머리글을 지움)
+        const stub = this.env.COMMUNITY.get(this.env.COMMUNITY.idFromName("main"));
+        return await stub.fetch(new Request("https://internal/api" + path, { method, headers: { "x-ops-internal": "1", "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }));
+      },
+    };
   }
 
   putSave(a, body) {

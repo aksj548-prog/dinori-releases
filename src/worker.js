@@ -106,6 +106,12 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
+    if (url.pathname.startsWith("/api/ops/")) {                          // 운영자 도구 — 로그인 · 권한은 계정 서버 안에서 매번 검사
+      const h = new Headers(req.headers);
+      h.set("x-ip", req.headers.get("CF-Connecting-IP") || "0.0.0.0");
+      h.delete("x-ops-internal");
+      return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(new Request(req, { headers: h }));
+    }
     if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/"))     // 계정 연동 · 클라우드 저장
       return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
     if (url.pathname.startsWith("/api/clash/"))                          // 대격돌 실유저 매칭 (로비·방 하나로 — 락스텝 중계)
@@ -118,6 +124,7 @@ export default {
     const stub = env.COMMUNITY.get(env.COMMUNITY.idFromName("main"));
     const h = new Headers(req.headers);
     h.set("x-ip", req.headers.get("CF-Connecting-IP") || "0.0.0.0");
+    h.delete("x-ops-internal");                                          // 운영자 도구만 달 수 있는 머리글 — 밖에서 온 건 지움
     return stub.fetch(new Request(req, { headers: h }));
   },
 };
@@ -291,6 +298,7 @@ export class Community extends DurableObject {
       if ((r = p.match(/^\/img\/(\d+)$/)) && m === "GET") return this.image(+r[1]);
       if (p === "/report" && m === "POST") return this.report(req, ip);
       if (p === "/admin" && m === "POST") return this.admin(req);
+      if (p.startsWith("/_ops/")) return req.headers.get("x-ops-internal") === "1" ? this.opsMod(req, url, p.slice(6)) : json({ error: "없는 주소예요" }, 404);
       if (p.startsWith("/pvp/")) return this.pvp(req, ip, p.slice(5), m, url);
       if (p.startsWith("/g/")) return this.game(req, ip, p.slice(3), m, url);
       return json({ error: "없는 주소예요" }, 404);
@@ -427,6 +435,52 @@ export class Community extends DurableObject {
       if (r) this.sql.exec("INSERT OR IGNORE INTO bans(ip,created) VALUES(?,?)", r.ip, Date.now());
     }
     return json({ ok: true });
+  }
+
+  // 운영자 도구(계정 서버 → 여기) — 글 · 댓글 · 채팅 목록과 숨기기 · 차단. 작성자 IP 는 가려서만 내보냄
+  async opsMod(req, url, what) {
+    const mask = ip => { const q = String(ip || "").split("."); return q.length === 4 ? `${q[0]}.${q[1]}.*.*` : String(ip || "").slice(0, 9) + "…"; };
+    if (what === "list") {
+      const kind = url.searchParams.get("kind") || "post", page = Math.max(0, +url.searchParams.get("page") || 0), per = 30;
+      const text = clean(url.searchParams.get("q"), 30).toLowerCase(), only = url.searchParams.get("hidden") === "1";
+      const t = { post: "posts", comment: "comments", chat: "chat" }[kind];
+      if (kind === "ban") {
+        const rows = this.sql.exec("SELECT rowid id, ip, created FROM bans ORDER BY created DESC LIMIT 100").toArray();
+        return json({ kind, rows: rows.map(r => ({ id: r.id, ip: mask(r.ip), created: r.created })), page: 0, more: false });
+      }
+      if (!t) return json({ error: "종류가 올바르지 않아요" }, 400);
+      const col = kind === "post" ? "id, nick, title, substr(body,1,160) body, created, hidden, reports, ip" : kind === "comment" ? "id, post_id, nick, substr(body,1,160) body, created, hidden, ip" : "id, nick, substr(body,1,160) body, created, hidden, ip";
+      const cond = [], args = [];
+      if (text) { cond.push("(instr(lower(nick),?)>0 OR instr(lower(body),?)>0)"); args.push(text, text); }
+      if (only) cond.push("hidden=1");
+      const rows = this.sql.exec(`SELECT ${col} FROM ${t} ${cond.length ? "WHERE " + cond.join(" AND ") : ""} ORDER BY id DESC LIMIT ${per + 1} OFFSET ${page * per}`, ...args).toArray();
+      return json({ kind, rows: rows.slice(0, per).map(r => ({ ...r, ip: mask(r.ip) })), page, more: rows.length > per });
+    }
+    if (what === "act" && req.method === "POST") {
+      const d = await req.json().catch(() => ({})), id = d.id | 0, a = String(d.action || "");
+      const T = { post: "posts", comment: "comments", chat: "chat" };
+      if (a === "hide" || a === "unhide") {
+        const t = T[d.kind];
+        if (!t) return json({ error: "종류가 올바르지 않아요" }, 400);
+        const v = a === "hide" ? 1 : 0;
+        if (t === "comments") {
+          const r = this.sql.exec("SELECT post_id, hidden FROM comments WHERE id=?", id).toArray()[0];
+          this.sql.exec("UPDATE comments SET hidden=? WHERE id=?", v, id);
+          if (r && r.hidden !== v) this.sql.exec("UPDATE posts SET comments=MAX(0,comments+?) WHERE id=?", v ? -1 : 1, r.post_id);
+        } else if (t === "posts") this.sql.exec(v ? "UPDATE posts SET hidden=1 WHERE id=?" : "UPDATE posts SET hidden=0, reports=0 WHERE id=?", id);
+        else { this.sql.exec("UPDATE chat SET hidden=? WHERE id=?", v, id); if (v) this.broadcast({ t: "hide", id }); }
+        return json({ ok: true });
+      }
+      if (a === "ban") {                                                  // 작성자 IP 차단 (글 · 댓글 · 채팅 번호로)
+        const t = T[d.kind];
+        const r = t && this.sql.exec(`SELECT ip FROM ${t} WHERE id=?`, id).toArray()[0];
+        if (!r) return json({ error: "없는 글이에요" }, 404);
+        this.sql.exec("INSERT OR IGNORE INTO bans(ip,created) VALUES(?,?)", r.ip, Date.now());
+        return json({ ok: true });
+      }
+      if (a === "unban") { this.sql.exec("DELETE FROM bans WHERE rowid=?", id); return json({ ok: true }); }
+    }
+    return json({ error: "없는 주소예요" }, 404);
   }
 
   // ── 실시간 채팅 (WebSocket · 쉬는 동안 비용 없는 hibernation) ──
