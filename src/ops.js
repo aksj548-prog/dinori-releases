@@ -51,7 +51,13 @@ export function opsInit(A) {
     CREATE INDEX IF NOT EXISTS ops_audit_target ON ops_audit(target, ts);
     CREATE TABLE IF NOT EXISTS ops_fail(k TEXT PRIMARY KEY, n INTEGER, until INTEGER, last INTEGER);
     CREATE TABLE IF NOT EXISTS suspend(aid TEXT PRIMARY KEY, until INTEGER, reason TEXT, by TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS ops_block(id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, pid TEXT, reason TEXT, by TEXT, created INTEGER, aid TEXT, UNIQUE(provider, pid));
   `);
+}
+
+/** 삭제 때 «재가입 차단» 한 로그인인가 (accounts.js 의 finish 가 부름) */
+export function isBlocked(A, provider, pid) {
+  return A.sql.exec("SELECT 1 FROM ops_block WHERE provider=? AND pid=?", provider, pid).toArray().length > 0;
 }
 
 /** 제재 중인 계정인가 (온라인 기능 막기용 — accounts.js 의 /internal/nick 이 부름) → null 또는 {until, reason} */
@@ -146,6 +152,10 @@ export async function opsFetch(A, req, url, ctx) {
     if (p === "/suspend" && req.method === "POST") return need("operator") ? suspend(A, S, body, ip) : deny();
     if (p === "/unsuspend" && req.method === "POST") return need("operator") ? unsuspend(A, S, body, ip) : deny();
     if (p === "/nick" && req.method === "POST") return need("operator") ? nick(A, S, body, ctx, ip) : deny();
+    // ── 계정 삭제 · 재가입 차단 (총관리자만 — 되돌릴 수 없어서) ──
+    if (p === "/delete_account" && req.method === "POST") return need("owner") ? deleteAccount(A, S, body, ip) : deny();
+    if (p === "/blocks" && req.method === "GET") return need("owner") ? json({ rows: A.sql.exec("SELECT id, provider, pid, reason, by, created, aid FROM ops_block ORDER BY id DESC LIMIT 200").toArray().map(r => ({ ...r, pid: "…" + String(r.pid).slice(-4) })) }) : deny();
+    if (p === "/unblock" && req.method === "POST") return need("owner") ? unblock(A, S, body, ip) : deny();
 
     // ── 커뮤니티 (글 · 댓글 · 채팅 · 차단) — 커뮤니티 서버에 전달 ──
     if (p === "/community" && req.method === "GET") return need("viewer") ? ctx.community("GET", "/_ops/list?" + q.toString()) : deny();
@@ -251,6 +261,35 @@ async function suspend(A, S, b, ip) {
   audit(A, S, "suspend", aid, { days, reason }, ip);
   return json({ ok: true, until });
 }
+// 계정 삭제: 지갑 · 저장 · 닉네임 · 연동 · 제재 · 받은 우편을 지움. 입출금 기록(wlog)은 환불 · 분쟁 확인용으로 남겨 둠
+//  · 제재 중인 계정이거나 «재가입 차단»을 켜면, 같은 스팀 · 구글 · 네이버 로그인으로 새 계정을 못 만들어요 (삭제로 제재를 피하는 길 막기)
+function deleteAccount(A, S, b, ip) {
+  const aid = clean(b.aid, 64), reason = clean(b.reason, 80);
+  if (!reason) return json({ error: "사유를 적어 주세요" }, 400);
+  const a = A.sql.exec("SELECT aid, name, created, seen FROM acct WHERE aid=?", aid).toArray()[0];
+  if (!a) return json({ error: "없는 계정이에요" }, 404);
+  if (clean(b.confirm, 64) !== aid) return json({ error: "확인을 위해 계정 번호를 그대로 입력해 주세요" }, 400);
+  const nk = A.sql.exec("SELECT nick FROM nicks WHERE aid=?", aid).toArray()[0];
+  const idents = A.sql.exec("SELECT provider, pid FROM ident WHERE aid=?", aid).toArray();
+  const w = A.sql.exec("SELECT crystal, sp_amber, enh_stone, awaken_stone, phoenix_feather FROM wallet WHERE aid=?", aid).toArray()[0] || {};
+  const nsave = A.sql.exec("SELECT COUNT(*) n FROM saves WHERE aid=?", aid).one().n;
+  const sp = suspendedInfo(A, aid);
+  const block = !!b.block || !!sp;
+  const now = Date.now();
+  if (block) for (const i of idents) A.sql.exec("INSERT OR IGNORE INTO ops_block(provider,pid,reason,by,created,aid) VALUES(?,?,?,?,?,?)", i.provider, i.pid, reason, S.name, now, aid);
+  for (const t of ["ident", "saves", "wallet", "nicks", "suspend", "mail_claim"]) A.sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
+  A.sql.exec("DELETE FROM mail WHERE aid=?", aid);                       // 이 계정에게만 간 우편 (전체 우편은 그대로)
+  A.sql.exec("DELETE FROM acct WHERE aid=?", aid);                       // 토큰이 같이 사라져서 게임은 바로 로그아웃돼요
+  audit(A, S, "delete_account", aid, { name: a.name, nick: nk ? nk.nick : null, providers: idents.map(i => i.provider), created: a.created, seen: a.seen, wallet: w, saves: nsave, suspended: !!sp, blocked: block, reason }, ip);
+  return json({ ok: true, blocked: block });
+}
+function unblock(A, S, b, ip) {
+  const id = b.id | 0, r = A.sql.exec("SELECT provider, aid FROM ops_block WHERE id=?", id).toArray()[0];
+  if (!r) return json({ error: "없는 차단이에요" }, 404);
+  A.sql.exec("DELETE FROM ops_block WHERE id=?", id);
+  audit(A, S, "unblock", r.aid || String(id), { provider: r.provider, memo: clean(b.reason, 80) }, ip);
+  return json({ ok: true });
+}
 function unsuspend(A, S, b, ip) {
   const aid = clean(b.aid, 64);
   A.sql.exec("DELETE FROM suspend WHERE aid=?", aid);
@@ -280,7 +319,7 @@ function auditList(A, q, seeIp) {
   const page = Math.max(0, +q.get("page") || 0), per = 50, who = clean(q.get("who"), 24), action = clean(q.get("action"), 30), target = clean(q.get("target"), 80);
   const cond = [], args = [];
   if (who) { cond.push("who=?"); args.push(who); }
-  if (action) { cond.push("action LIKE ?"); args.push(action.replace(/[%_]/g, "") + "%"); }
+  if (action) { cond.push("action LIKE ? ESCAPE '\\'"); args.push(action.replace(/[\\%_]/g, c => "\\" + c) + "%"); }   // 밑줄(_)이 들어간 작업 이름(coin_grant)도 그대로 찾기
   if (target) { cond.push("target=?"); args.push(target); }
   const rows = A.sql.exec(`SELECT id, ts, who, role, action, target, detail, ip FROM ops_audit ${cond.length ? "WHERE " + cond.join(" AND ") : ""} ORDER BY id DESC LIMIT ${per + 1} OFFSET ${page * per}`, ...args).toArray();
   return json({ rows: rows.slice(0, per).map(r => ({ ...r, ip: seeIp ? r.ip : maskIp(r.ip) })), page, more: rows.length > per });

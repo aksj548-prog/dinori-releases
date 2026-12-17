@@ -44,3 +44,4 @@ td.wrap { max-width:420px; word-break:break-word; } td.num { text-align:right; f
 .toast.err { background:var(--red); }
 .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
 .pos { color:var(--green2); } .neg { color:var(--red); }
+.danger-zone { border-color:#d9a79f; background:#fbf1ee; }

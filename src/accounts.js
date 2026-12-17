@@ -3,7 +3,7 @@
 // · 게임: 세션 번호를 만들어 브라우저로 /api/auth/start 를 열고 → /api/auth/poll 로 결과(계정 번호·토큰)를 받아감
 // · 저장: /api/acct/save (게임이 zlib+base64 로 압축한 세이브) — 계정마다 최신 1개 + 직전 1개
 import { DurableObject } from "cloudflare:workers";
-import { opsInit, opsFetch, suspendedInfo, COIN_CAP } from "./ops.js";
+import { opsInit, opsFetch, suspendedInfo, isBlocked, COIN_CAP } from "./ops.js";
 import { mailInit, mailOps, mailUserExtra, mailAcct } from "./mail.js";   // 운영자 도구 (로그인 · 권한 · 감사 · 유저 조회 · 지급 · 제재)
 
 const json = (d, s = 200) => new Response(JSON.stringify(d), {
@@ -249,6 +249,7 @@ export class Accounts extends DurableObject {
   }
 
   async finish(prov, pid, pname, ss, s) {
+    if (isBlocked(this, prov, pid)) return page("이용할 수 없어요", "이 로그인으로는 다이노리 계정을 만들거나 연결할 수 없어요. 문의가 필요하면 홈페이지 커뮤니티에 남겨 주세요.", false);
     const now = Date.now();
     const had = this.sql.exec("SELECT aid FROM ident WHERE provider=? AND pid=?", prov, pid).toArray()[0];
     let aid;

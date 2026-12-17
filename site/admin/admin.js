@@ -80,6 +80,7 @@
     for (const ex of extraTabs) if (!ex.role || rank(me.role) >= rank(ex.role)) tabs.push([ex.id, ex.name, ex.view]);
     if (rank(me.role) >= rank("operator")) tabs.push(["audit", "감사 기록", tabAudit]);
     if (me.role === "owner") tabs.push(["ops", "운영자 계정", tabOperators]);
+    if (me.role === "owner") tabs.push(["blocks", "재가입 차단", tabBlocks]);
     cur = cur && tabs.some(t => t[0] === cur) ? cur : "dash";
     shell();
   }
@@ -168,6 +169,30 @@
     if (r.audit.length) box.append(h("div", { class: "card" }, h("h3", {}, "이 유저에 대한 운영 기록"),
       h("table", {}, h("tbody", {}, r.audit.map(a => h("tr", {}, h("td", { class: "small" }, when(a.ts)), h("td", {}, a.who), h("td", {}, a.action), h("td", { class: "wrap mono" }, a.detail)))))));
     if (extraUser.length) for (const f of extraUser) f(box, r, refresh);
+    if (me.role === "owner") box.append(deleteCard(r, box));
+  }
+
+  // 계정 삭제 (총관리자만) — 계정 번호를 직접 입력해야 눌러져요
+  function deleteCard(r, box) {
+    const reason = h("input", { type: "text", maxlength: 80, placeholder: "삭제 사유 (감사 기록에 남아요)", style: "width:320px" });
+    const confirmIn = h("input", { type: "text", placeholder: "계정 번호를 그대로 입력", style: "width:220px", autocomplete: "off" });
+    const block = h("input", { type: "checkbox", checked: r.suspended ? true : null, disabled: r.suspended ? true : null });
+    const btn = h("button", { class: "danger", disabled: true }, "계정 삭제");
+    confirmIn.addEventListener("input", () => { btn.disabled = confirmIn.value.trim() !== r.aid; });
+    btn.addEventListener("click", async () => {
+      if (confirmIn.value.trim() !== r.aid) return;
+      if (!reason.value.trim()) return toast("사유를 적어 주세요", true);
+      if (!confirm(`정말 지울까요?\n\n${r.nick || "(닉네임 없음)"} · ${r.aid}\n클라우드 저장 · 지갑 · 닉네임 · 연동이 모두 사라지고 되돌릴 수 없어요.`)) return;
+      const x = await api("POST", "/delete_account", { aid: r.aid, confirm: confirmIn.value.trim(), reason: reason.value.trim(), block: block.checked });
+      if (!x.ok) return toast(x.error || "지우지 못했어요", true);
+      toast(x.blocked ? "계정을 지웠어요 (같은 로그인으로 재가입 차단)" : "계정을 지웠어요");
+      clear(box).append(h("p", { class: "sub" }, "삭제된 계정이에요. 목록에서 다시 골라 주세요."));
+    });
+    return h("div", { class: "card danger-zone" }, h("h3", {}, "계정 삭제 (되돌릴 수 없음)"),
+      h("p", { class: "sub small" }, "클라우드 저장 · 지갑 · 닉네임 · 로그인 연동 · 이 계정에게만 간 우편이 지워지고, 게임은 다음 접속 때 로그아웃돼요. 입출금 기록과 운영 기록은 남아요. 커뮤니티 글과 랭킹의 이름은 그대로일 수 있어요."),
+      h("div", { class: "row" }, reason), h("div", { class: "row" }, confirmIn),
+      h("div", { class: "row" }, h("label", {}, block, " 같은 스팀 · 구글 · 네이버 로그인으로 다시 가입 못 하게 막기", r.suspended ? " (제재 중이라 자동으로 막아요)" : "")),
+      h("div", { class: "row" }, btn));
   }
   const extraUser = [];
 
@@ -288,6 +313,21 @@
           if (!r.ok) return toast(r.error, true); toast("운영자를 만들었어요"); name.value = pw.value = ""; load();
         } }, "만들기")),
         h("p", { class: "sub small" }, "비밀번호는 직접 정해서 그 사람에게 따로 알려 주세요. 서버에는 해시로만 저장돼요. 운영자는 한 번에 지급할 수 있는 양에 한도가 있어요.")), out);
+    load();
+  }
+
+  // ── 재가입 차단 목록 (총관리자만) ──
+  async function tabBlocks(box) {
+    const out = h("div", {});
+    const load = async () => {
+      const r = await api("GET", "/blocks"); clear(out); if (!r.ok) return out.append(h("p", { class: "neg" }, r.error));
+      if (!r.rows.length) return out.append(h("p", { class: "sub" }, "차단된 로그인이 없어요."));
+      out.append(h("table", {}, h("thead", {}, h("tr", {}, ["번호", "로그인", "계정 번호", "사유", "처리한 사람", "때", ""].map(x => h("th", {}, x)))),
+        h("tbody", {}, r.rows.map(b => h("tr", {}, h("td", {}, b.id), h("td", {}, b.provider + " " + b.pid), h("td", { class: "mono small" }, b.aid || "-"), h("td", { class: "wrap" }, b.reason), h("td", {}, b.by),
+          h("td", { class: "small" }, when(b.created)),
+          h("td", {}, h("button", { class: "small", onclick: async () => { if (!confirm("차단을 풀까요? 같은 로그인으로 다시 가입할 수 있게 돼요.")) return; const x = await api("POST", "/unblock", { id: b.id, reason: "해제" }); if (!x.ok) return toast(x.error, true); toast("풀었어요"); load(); } }, "차단 풀기")))))));
+    };
+    box.append(h("h2", {}, "재가입 차단"), h("p", { class: "sub small" }, "계정을 지울 때 «다시 가입 못 하게 막기»를 켠(또는 제재 중이던) 로그인 목록이에요. 로그인 번호는 끝 4자리만 보여요."), out);
     load();
   }
 
