@@ -13,7 +13,7 @@ const LIMITS = {
 };
 const TYPES = ["guide", "shot", "free"];
 // 온라인 대결 — 하루 도전 10번 · 팀 5마리 · 30일 넘게 안 올린 팀은 상대 목록에서 빠짐
-const PVP = { daily: 10, teamMax: 5, statMax: 50_000_000, staleDays: 30, sameOpp: 3, joinGap: 20, teamGap: 5, resultGap: 3 };
+const PVP = { daily: 20, teamMax: 5, statMax: 50_000_000, staleDays: 30, sameOpp: 3, joinGap: 20, teamGap: 5, resultGap: 3 };
 
 // ── 발굴 기지(시·도) · 판게아 컵 (예전 이름: 천하통일 리그) ──
 const REGIONS = ["서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종", "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"];
