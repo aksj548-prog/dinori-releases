@@ -4,7 +4,9 @@
 // 규칙: 혼자(사람 1명)는 시작 안 함 — 90초가 지나도 한 명 더 올 때까지 기다림. 테스트 버전(test)은 혼자 바로 시작 · 보상 없음.
 import { DurableObject } from "cloudflare:workers";
 import { Brawl, cleanUnit, botUnits, BOT_NAMES, rng, TICK } from "./brawl.js";
+import { packUnits } from "./clash_hall.js";
 
+const PARTY_PENDING_MS = 20_000;  // 파티 시작 뒤 파티원이 모두 로비에 들어와야 하는 시간 (12/18 파티)
 const WAIT_MS = 90_000;           // 최대 대기
 const START_MS = 6_000;           // 방이 만들어진 뒤 모두 들어올 때까지 (다 들어오면 바로)
 const KEEP_MS = 30_000;           // 끝난 뒤 방 유지
@@ -17,6 +19,36 @@ const tierOf = s => (TIERS.find(([, lo]) => s >= lo) || TIERS[TIERS.length - 1])
 const kstDay = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
 const send = (ws, o) => { try { ws.send(JSON.stringify(o)); } catch (e) { /* 끊김 */ } };
 const rid = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("");
+
+// 12/18 파티: 같은 파티는 같은 팀. brawl.js 의 팀 나누기(splitTeams)는 파티를 모르므로,
+// 생성 직후 유닛이 놓이기 전(spawn)에 «파티를 쪼개지 않는 가장 균형 잡힌 5:5» 로 팀만 다시 정한다.
+let PARTY_NOW = null;
+class PartyBrawl extends Brawl {
+  spawn() {
+    if (PARTY_NOW && PARTY_NOW.length) assignParties(this.players, PARTY_NOW);
+    super.spawn();
+  }
+}
+
+export function assignParties(players, groups) {
+  const n = players.length, half = n / 2;
+  const inParty = new Set(groups.flat());
+  const units = [...groups.map((g) => g.slice()), ...players.map((_, i) => i).filter((i) => !inParty.has(i)).map((i) => [i])];
+  const k = units.length;
+  const totalHum = players.filter((p) => p.human).length;
+  const totalPow = players.reduce((a, p) => a + p.power, 0);
+  let best = null, bk = Infinity;
+  for (let mask = 0; mask < (1 << k); mask++) {
+    let cnt = 0, hum = 0, pow = 0;
+    for (let u = 0; u < k; u++) if ((mask >> u) & 1) for (const i of units[u]) { cnt++; if (players[i].human) hum++; pow += players[i].power; }
+    if (cnt !== half) continue;
+    const key = Math.abs(totalHum - 2 * hum) * 1e9 + Math.abs(totalPow - 2 * pow) + ((mask & 1) ? 0.5 : 0);    // 사람 수 균형 → 세기 균형
+    if (key < bk) { bk = key; best = mask; }
+  }
+  if (best === null) return false;                              // 나눌 수 없으면(로비가 미리 걸러서 거의 없음) 기존 팀 그대로
+  units.forEach((u, idx) => { for (const i of u) players[i].team = ((best >> idx) & 1) ? 0 : 1; });
+  return true;
+}
 
 export class BrawlHall extends DurableObject {
   constructor(ctx, env) {
@@ -58,34 +90,91 @@ export class BrawlHall extends DurableObject {
         const units = (Array.isArray(m.team) ? m.team : []).slice(0, 5).map(cleanUnit).filter(Boolean);
         if (units.length < 1) { send(ws, { t: "error", msg: "출전할 공룡이 없어요" }); ws.close(1000); return; }
         const power = units.reduce((a, u) => a + u.rating, 0);
+        let party = null, pn = 0;
+        if (m.party && !m.test) {                                    // 12/18 파티: 파티장이 대난투극으로 시작한 파티여야 함 (파티 인원은 서버가 확인)
+          const info = await this.partyInfo(m.party);
+          if (!info.ok || !info.busy || info.game !== "brawl") { send(ws, { t: "error", msg: "파티 정보가 맞지 않아요. 파티장이 다시 시작해 주세요." }); ws.close(1000); return; }
+          party = info.code; pn = info.n;
+        }
         for (const o of this.q.filter(x => x.aid === ac.aid)) { send(o.ws, { t: "error", msg: "다른 창에서 들어왔어요" }); try { o.ws.close(1000); } catch (e) { /* */ } }
         this.q = this.q.filter(x => x.aid !== ac.aid);
-        me = { ws, aid: ac.aid, nick: ac.nick, units, power, joined: Date.now() };
+        me = { ws, aid: ac.aid, nick: ac.nick, units, power, joined: Date.now(), party, pn };
         if (m.test) { this.startMatch([me], true); return; }          // 테스트 버전: 혼자 바로 (보상 없음)
         this.q.push(me);
         if (this.q.length === 1) this.deadline = Date.now() + (+this.env.BRAWL_WAIT_MS || WAIT_MS);
         this.lobbyTick();
-      } else if (m.t === "start_now" && me && this.q.includes(me) && this.q.length >= 2) {
-        this.startMatch(this.q.splice(0, 10), false);
+      } else if (m.t === "start_now" && me && this.q.includes(me)) {
+        const pick = this.pickGroup();
+        if (pick.length >= 2) this.startMatch(this.take(pick), false);
       }
     });
-    const bye = () => { if (me) { this.q = this.q.filter(x => x !== me); if (!this.q.length) this.deadline = 0; this.lobbyCast(); } };
+    const bye = () => {
+      if (!me) return;
+      this.q = this.q.filter(x => x !== me);
+      if (me.party && !me.matched) this.partyDrop(me.party, "파티원이 대기실에서 나갔어요");      // 파티는 쪼개지지 않음 — 나머지도 함께 나가게
+      if (!this.q.length) this.deadline = 0;
+      this.lobbyCast();
+    };
     ws.addEventListener("close", bye);
     ws.addEventListener("error", bye);
     if (!this.timer) this.timer = setInterval(() => this.lobbyTick(), 1000);
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  // 12/18 파티 — 파티원이 모두 로비에 들어온 파티만 한 덩어리로 짝지음 (한 팀 5명 · 전체 10명 안에서 두 팀으로 나눌 수 있게)
+  units() {
+    const seen = new Set(), out = [];
+    for (const x of this.q) {
+      if (!x.party) { out.push([x]); continue; }
+      if (seen.has(x.party)) continue;
+      seen.add(x.party);
+      const mem = this.q.filter(y => y.party === x.party);
+      if (mem.length >= x.pn) out.push(mem.slice(0, x.pn));
+    }
+    return out;
+  }
+
+  pickGroup() { return packUnits(this.units(), 5, 10).flat(); }
+
+  take(pick) {
+    const gone = new Set(pick);
+    this.q = this.q.filter(x => !gone.has(x));
+    if (!this.q.length) this.deadline = 0;
+    return pick;
+  }
+
+  async partyInfo(code) {
+    try {
+      const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("main")).fetch(new Request("https://internal/internal/party/check", {
+        method: "POST", body: JSON.stringify({ code }) }));
+      return await res.json();
+    } catch (e) { return { ok: false }; }
+  }
+
+  partyDrop(code, msg) {
+    const gone = this.q.filter(x => x.party === code);
+    if (!gone.length) return;
+    this.q = this.q.filter(x => x.party !== code);
+    for (const x of gone) { send(x.ws, { t: "error", msg }); try { x.ws.close(1000); } catch (e) { /* */ } }
+  }
+
   lobbyTick() {
-    if (this.q.length >= 10) { this.startMatch(this.q.splice(0, 10), false); }
-    else if (this.q.length >= 2 && this.deadline && Date.now() >= this.deadline) { this.startMatch(this.q.splice(0, 10), false); }
+    const now = Date.now();
+    const pend = new Map();                                       // 파티원이 다 안 모인 파티가 오래 기다리면 접음
+    for (const x of this.q) if (x.party) { const e = pend.get(x.party) || { n: 0, first: x.joined, pn: x.pn }; e.n++; e.first = Math.min(e.first, x.joined); pend.set(x.party, e); }
+    for (const [code, e] of pend) if (e.n < e.pn && now - e.first > PARTY_PENDING_MS) this.partyDrop(code, "파티원이 모두 대기실에 들어오지 못했어요");
+    const pick = this.pickGroup();
+    if (pick.length >= 10) { this.startMatch(this.take(pick), false); }
+    else if (pick.length >= 2 && this.deadline && now >= this.deadline) { this.startMatch(this.take(pick), false); }
+    if (!this.q.length) this.deadline = 0;
     this.lobbyCast();
     if (!this.q.length && this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 
   lobbyCast() {
     const left = this.left();
-    const msg = { t: "lobby", n: this.q.length, names: this.q.map(x => x.nick), left, solo: this.q.length === 1 && left === 0, can_start: this.q.length >= 2 };
+    const ready = this.pickGroup().length;
+    const msg = { t: "lobby", n: this.q.length, names: this.q.map(x => x.nick), left, solo: this.q.length === 1 && left === 0, can_start: ready >= 2 };
     for (const x of this.q) send(x.ws, msg);
   }
 
@@ -95,6 +184,9 @@ export class BrawlHall extends DurableObject {
     const avg = humans.reduce((a, h) => a + h.power, 0) / humans.length;
     const names = BOT_NAMES.slice().sort(() => R() - 0.5);
     const players = humans.map(h => ({ name: h.nick, human: true, units: h.units, power: h.power, aid: h.aid, tok: rid() }));
+    const byParty = new Map();                                    // 12/18 파티원 번호끼리 묶어 방에 알려 줌 (같은 팀으로)
+    humans.forEach((h, i) => { if (h.party) byParty.set(h.party, [...(byParty.get(h.party) || []), i]); });
+    const parties = [...byParty.values()].filter(g => g.length > 1);
     for (let i = 0; players.length < 10; i++) {
       const tmpl = humans[i % humans.length].units;
       const tp = avg * (0.93 + R() * 0.14), scale = tp / Math.max(1, humans[i % humans.length].power);   // 12/08 사람 평균 세기 ±7%
@@ -102,8 +194,9 @@ export class BrawlHall extends DurableObject {
       players.push({ name: names[i % names.length], human: false, units, power: units.reduce((a, u) => a + u.rating, 0) });
     }
     const stub = this.env.BRAWL.get(this.env.BRAWL.idFromName("room:" + id));
-    await stub.fetch(new Request("https://internal/internal/brawl/init", { method: "POST", body: JSON.stringify({ id, seed, players, test }) }));
+    await stub.fetch(new Request("https://internal/internal/brawl/init", { method: "POST", body: JSON.stringify({ id, seed, players, test, parties }) }));
     for (const h of humans) {
+      h.matched = true;
       const pl = players.find(x => x.aid === h.aid);
       send(h.ws, { t: "match", room: id, tok: pl.tok, humans: humans.length });
       try { h.ws.close(1000); } catch (e) { /* */ }
@@ -178,7 +271,10 @@ export class BrawlHall extends DurableObject {
 
   // ───────────── 방 ─────────────
   roomInit(body) {
-    const b = new Brawl(body.players.map(p => ({ name: p.name, human: p.human, units: p.units, power: p.power })), body.seed);
+    PARTY_NOW = Array.isArray(body.parties) ? body.parties : null;
+    let b;
+    try { b = new PartyBrawl(body.players.map(p => ({ name: p.name, human: p.human, units: p.units, power: p.power })), body.seed); }
+    finally { PARTY_NOW = null; }
     for (const p of b.players) p.ai = true;          // 들어오기 전까지는 AI 가 대신
     this.room = { id: body.id, b, test: !!body.test, started: false, created: Date.now(), done: false,
       seats: body.players.map((p, i) => ({ idx: i, tok: p.tok || null, aid: p.aid || null, nick: p.name, human: p.human, ws: null, left: false })) };

@@ -5,10 +5,16 @@
 //    → 모자란 칸은 게임(클라이언트)이 AI 로 채움
 //  · 방: 챔피언 선택(draft) → 시작(start) → 모두 준비(ready) → 묶음 전달(T) · 1초마다 상태 해시 비교
 //  · 한 컴퓨터가 나가면 그 자리는 모든 컴퓨터에서 같은 순간 AI 가 이어받음 ([team, slot, ["left"]])
+//  · 파티(12/18): 코드로 모은 친구끼리 «한 덩어리» 로 같은 팀에 들어간다 — 파티 채널(pcreate · pjoin · pgo …)과 대기열(join 의 party 코드)이 따로 있다.
+//    파티원이 모두 대기열에 들어와야 매칭 대상이 되고, 한 명이라도 나가면 파티 전체가 대기열에서 빠진다.
+//  · 묶음 주기(12/18): 클라이언트가 join 의 tt(묶음 하나의 스텝 수: 4 → 0.033초 · 6 → 0.05초)로 알려 주면 그 방은 그 주기로 보낸다 (옛 버전은 tt 가 없어 0.05초 그대로).
 // 이 파일은 Cloudflare 와 상관없는 순수 로직 — cf_do.js(운영) · local_server.js(시험)가 감싼다.
 
 export const PROTO = 1;
-export const TURN_MS = 50;
+export const TURN_MS = 50;                 // 옛 클라이언트(tt 없음) 묶음 주기
+export const TICK_MS = 10;                 // 서버 시계 간격 (0.033초 묶음을 제때 보내려면 촘촘해야 함)
+const STEP_MS = 1000 / 120;                // 클라이언트 판 계산 한 스텝
+const TT_OK = new Set([4, 6]);
 export const DRAFT_MS = 30000;
 export const READY_MS = 15000;
 const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
@@ -17,8 +23,48 @@ const SIZES = [1, 3, 5];
 const OPS = new Set(["kd", "ku", "aim", "click", "cancel", "clr", "buy", "sell", "up"]);
 const MAX_CMDS_PER_SEC = 240;
 const MAX_ROOMS = 400;
+const PARTY_MAX = 5, MAX_PARTIES = 3000;
+const PARTY_PENDING_MS = 20000;            // 파티장이 시작한 뒤 파티원이 모두 대기열에 들어와야 하는 시간
+const PARTY_BUSY_MS = 150000;              // 매칭 중 표시가 이 시간 뒤엔 저절로 풀림 (알림이 새어도 파티가 영영 잠기지 않게)
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const str = (v, n) => String(v ?? "").slice(0, n);
+
+// ───── 팀 나누기 도우미 (대난투극 로비도 가져다 씀) — 파티는 쪼개지 않고 한 팀에
+// sizes 를 두 팀(각각 cap 명 이하)으로 나눌 수 있나
+export function canSplit(sizes, cap) {
+  let reach = new Set([0]);
+  for (const s of sizes) { const nx = new Set(reach); for (const r of reach) nx.add(r + s); reach = nx; }
+  const total = sizes.reduce((a, b) => a + b, 0);
+  for (const a of reach) if (a <= cap && total - a <= cap) return true;
+  return false;
+}
+
+// units: [[client…], …] 먼저 온 순서. 한 팀 cap 명 · 총 total 명을 넘지 않고, 두 팀으로 나눌 수 있는 만큼 앞에서부터 고름
+export function packUnits(units, cap, total) {
+  const chosen = []; let n = 0;
+  for (const u of units) {
+    if (n + u.length > total || u.length > cap) continue;
+    if (!canSplit([...chosen.map((x) => x.length), u.length], cap)) continue;
+    chosen.push(u); n += u.length;
+  }
+  return chosen;
+}
+
+// 고른 덩어리를 두 팀으로: 팀 인원 차이가 가장 적게 (파티는 같은 팀). 반환: 덩어리 번호 → 0 | 1
+export function splitUnits(units, cap) {
+  const k = units.length;
+  let best = null, bc = Infinity;
+  for (let mask = 0; mask < (1 << k); mask++) {
+    let a = 0, b = 0;
+    for (let i = 0; i < k; i++) (mask >> i) & 1 ? (b += units[i].length) : (a += units[i].length);
+    if (a > cap || b > cap) continue;
+    const cost = Math.abs(a - b) * 4 + ((mask & 1) ? 1 : 0);          // 같으면 첫 덩어리가 0팀
+    if (cost < bc) { bc = cost; best = mask; }
+  }
+  if (best === null) return units.map((_, i) => i % 2);
+  return units.map((_, i) => (best >> i) & 1);
+}
 
 export class ClashHall {
   constructor({ now = () => Date.now(), random = Math.random } = {}) {
@@ -29,11 +75,13 @@ export class ClashHall {
     this.clients = new Set();
     this.lastQueueMsg = 0;
     this.lastMatchCheck = 0;
+    this.parties = new Map();  // 파티 코드 → {code, members:[client], leader, v, busy, go, goAt, queued:Set}
+    this.partySeq = 0;
   }
 
   // ───── 접속
   connect(send, close) {
-    const c = { send, close, state: "new", room: null, team: 0, slot: 0, joinedAt: 0, cmdWindow: 0, cmdCount: 0, hashes: null };
+    const c = { send, close, state: "new", room: null, team: 0, slot: 0, joinedAt: 0, cmdWindow: 0, cmdCount: 0, hashes: null, party: null, group: null, isParty: false };
     this.clients.add(c);
     return c;
   }
@@ -41,6 +89,8 @@ export class ClashHall {
   disconnect(c) {
     this.clients.delete(c);
     this.leaveQueue(c);
+    if (c.group && !c.room) this.partyAbort(c.group, "파티원이 매칭에서 나갔어요", c);
+    if (c.party) this.partyRemove(c);
     const room = c.room;
     if (!room) return;
     c.room = null;
@@ -56,6 +106,12 @@ export class ClashHall {
     switch (m.t) {
       case "join": return this.join(c, m);
       case "leave": return this.leave(c);
+      case "pcreate": return this.pcreate(c, m);
+      case "pjoin": return this.pjoin(c, m);
+      case "pleave": return this.partyRemove(c);
+      case "pkick": return this.pkick(c, m);
+      case "pgo": return this.pgo(c, m);
+      case "pidle": return this.pidle(c);
       case "pick": return this.pick(c, m);
       case "ready": return this.ready(c);
       case "c": return this.commands(c, m);
@@ -66,11 +122,18 @@ export class ClashHall {
 
   // ───── 대기열
   join(c, m) {
-    if (c.state !== "new") return;
+    if (c.state !== "new" || c.isParty) return;
     const size = Number(m.size), mode = str(m.mode, 16);
     if (m.proto !== PROTO) return this.fail(c, "게임 버전이 서버와 맞지 않아요. 업데이트해 주세요.");
     if (!SIZES.includes(size) || !MODES.includes(mode)) return this.fail(c, "지원하지 않는 방식이에요.");
     if (this.rooms.size >= MAX_ROOMS) return this.fail(c, "서버가 가득 찼어요. 잠시 뒤 다시 해 주세요.");
+    let party = null;
+    if (m.party) {                                              // 파티로 들어옴 — 파티장이 시작한 파티여야 하고 방식이 같아야 함
+      party = this.parties.get(str(m.party, 8).toUpperCase());
+      if (!party || !party.busy || !party.go || party.go.game !== "clash") return this.fail(c, "파티 정보가 맞지 않아요. 파티장이 다시 시작해 주세요.");
+      if (size < 2 || size !== party.go.size || mode !== party.go.mode) return this.fail(c, "파티가 정한 방식과 달라요.");
+      if (party.queued.size >= party.members.length) return this.fail(c, "이미 파티원이 모두 들어왔어요.");
+    }
     c.nick = str(m.nick, 16) || "공룡";
     c.aid = m.aid ?? null;
     c.size = size; c.mode = mode;
@@ -79,9 +142,11 @@ export class ClashHall {
     c.kind = str(m.kind, 32);
     c.instincts = Array.isArray(m.instincts) ? m.instincts.slice(0, 2).map((x) => str(x, 24)) : [];
     c.runes = Array.isArray(m.runes) ? m.runes.slice(0, 2).map((x) => str(x, 24)) : [];
+    c.tt = TT_OK.has(Number(m.tt)) ? Number(m.tt) : 6;           // 묶음 하나의 스텝 수 (4 → 0.033초) — 같은 값끼리만 한 방
     c.state = "queue";
     c.joinedAt = this.now();
-    const key = `${PROTO}|${c.version}|${size}|${mode}`;
+    if (party) { c.group = party; party.queued.add(c); }
+    const key = `${PROTO}|${c.version}|${size}|${mode}|${c.tt}`;
     c.groupKey = key;
     if (!this.queues.has(key)) this.queues.set(key, []);
     this.queues.get(key).push(c);
@@ -89,7 +154,11 @@ export class ClashHall {
   }
 
   leave(c) {
-    if (c.state === "queue") { this.leaveQueue(c); c.state = "new"; }
+    if (c.state === "queue") {
+      const grp = c.group;
+      this.leaveQueue(c); c.state = "new"; c.group = null;
+      if (grp) { grp.queued.delete(c); this.partyAbort(grp, "파티원이 매칭을 취소했어요", c); }
+    }
   }
 
   leaveQueue(c) {
@@ -107,36 +176,71 @@ export class ClashHall {
 
   fail(c, msg) { c.send({ t: "error", msg }); }
 
+  // 대기열 → «덩어리» 목록: 혼자 온 사람은 1명짜리, 파티는 모두 들어온 경우만 한 덩어리 (먼저 온 순서)
+  unitsOf(list) {
+    const seen = new Set(), out = [];
+    for (const c of list) {
+      const p = c.group;
+      if (!p) { out.push([c]); continue; }
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const mem = list.filter((x) => x.group === p);
+      if (mem.length === p.members.length) out.push(mem);
+    }
+    return out;
+  }
+
+  takeOut(list, chosen) {
+    const gone = new Set(chosen.flat());
+    for (let i = list.length - 1; i >= 0; i--) if (gone.has(list[i])) list.splice(i, 1);
+  }
+
   matchmake() {
     const now = this.now();
+    this.partyExpire(now);
     for (const [key, list] of [...this.queues]) {
-      if (!list.length) continue;
+      if (!list.length) { this.queues.delete(key); continue; }
       const size = list[0].size, need = size * 2;
-      while (list.length >= need) this.makeRoom(list.splice(0, need));
-      if (list.length && now - list[0].joinedAt >= MAX_WAIT[size]) this.makeRoom(list.splice(0, list.length));
+      for (;;) {                                               // 꽉 차면 바로
+        const chosen = packUnits(this.unitsOf(list), size, need);
+        if (chosen.reduce((a, u) => a + u.length, 0) !== need) break;
+        this.takeOut(list, chosen);
+        this.makeRoom(chosen.flat(), chosen);
+      }
+      for (;;) {                                               // 오래 기다렸으면 있는 사람끼리 (모자란 칸은 AI)
+        const units = this.unitsOf(list);
+        if (!units.length || now - units[0][0].joinedAt < MAX_WAIT[size]) break;
+        const chosen = packUnits(units, size, need);
+        this.takeOut(list, chosen);
+        this.makeRoom(chosen.flat(), chosen);
+      }
       if (!list.length) this.queues.delete(key);
     }
   }
 
-  makeRoom(humans) {
+  makeRoom(humans, units = humans.map((c) => [c])) {
     const first = humans[0];
     const id = Math.floor(this.random() * 2 ** 40).toString(36);
     const room = {
       id, size: first.size, mode: first.mode, map: first.map, phase: "draft", players: [], cmds: [], turn: 0,
       seed: Math.floor(this.random() * 2 ** 31), draftEnd: this.now() + DRAFT_MS, readyEnd: 0, nextTurn: 0, hashes: new Map(),
-      desynced: false,
+      desynced: false, tt: first.tt || 6, turnMs: (first.tt || 6) * STEP_MS,
     };
     const next = [0, 0];
-    humans.forEach((c, i) => {                // 들어온 순서대로 0팀 · 1팀 번갈아
-      const team = i % 2;
+    const hasParty = units.some((u) => u.length > 1);
+    const teamOf = new Map();
+    if (hasParty) splitUnits(units, first.size).forEach((tm, i) => units[i].forEach((c) => teamOf.set(c, tm)));
+    humans.forEach((c, i) => {                // 혼자 온 사람끼리는 들어온 순서대로 0팀 · 1팀 번갈아, 파티는 한 팀에
+      const team = hasParty ? teamOf.get(c) : i % 2;
       c.state = "room"; c.room = room; c.team = team; c.slot = next[team]++; c.done = false; c.ready = false; c.gone = false;
       c.pickKind = c.kind; c.lock = false;
       room.players.push(c);
     });
+    for (const c of humans) if (c.group) { const g = c.group; g.queued.delete(c); c.group = null; if (!g.queued.size) this.partyIdle(g); }
     this.rooms.set(id, room);
     const players = room.players.map((p) => ({ team: p.team, slot: p.slot, nick: p.nick }));
     for (const p of room.players) {
-      p.send({ t: "matched", room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000 });
+      p.send({ t: "matched", room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000, tt: room.tt });
     }
     this.sendPicks(room);
   }
@@ -168,7 +272,7 @@ export class ClashHall {
     room.phase = "loading";
     room.readyEnd = this.now() + READY_MS;
     const players = room.players.filter((p) => !p.gone).map((p) => ({ team: p.team, slot: p.slot, nick: p.nick, kind: p.pickKind, instincts: p.instincts, runes: p.runes }));
-    for (const p of room.players) if (!p.gone) p.send({ t: "start", size: room.size, mode: room.mode, map: room.map, seed: room.seed, players });
+    for (const p of room.players) if (!p.gone) p.send({ t: "start", size: room.size, mode: room.mode, map: room.map, seed: room.seed, players, tt: room.tt });
   }
 
   ready(c) {
@@ -182,7 +286,7 @@ export class ClashHall {
     if (room.phase !== "loading") return;
     room.phase = "game";
     room.nextTurn = this.now() + 300;      // 느린 컴퓨터도 첫 묶음을 받을 시간
-    for (const p of room.players) if (!p.gone) p.send({ t: "go" });
+    for (const p of room.players) if (!p.gone) p.send({ t: "go", tt: room.tt });
   }
 
   // ───── 판 진행
@@ -218,7 +322,130 @@ export class ClashHall {
     if (room.hashes.size > 60) room.hashes.delete(room.hashes.keys().next().value);
   }
 
-  // ───── 시계: 50ms 마다 호출
+  // ───── 파티 (코드로 모은 친구 — 같은 팀으로 매칭)
+  partyView(p, c) {
+    return { t: "party", code: p.code, v: p.v, members: p.members.map((x) => ({ nick: x.nick })), leader: p.members.indexOf(p.leader),
+      you: p.members.indexOf(c), busy: p.busy, game: p.go ? p.go.game : null };
+  }
+
+  partyCast(p) {
+    for (const c of p.members) c.send(this.partyView(p, c));
+  }
+
+  pcreate(c, m) {
+    if (c.party || c.state !== "new") return this.fail(c, "이미 파티에 있어요");
+    if (this.parties.size >= MAX_PARTIES) return this.fail(c, "지금은 파티를 만들 수 없어요. 잠시 뒤 다시 해 주세요.");
+    let code = "";
+    do { code = Array.from({ length: 5 }, () => CODE_CHARS[Math.floor(this.random() * CODE_CHARS.length)]).join(""); } while (this.parties.has(code));
+    c.isParty = true;
+    c.nick = str(m.nick, 16) || "공룡";
+    c.version = str(m.v, 24);
+    const p = { code, members: [c], leader: c, v: c.version, busy: false, go: null, goAt: 0, queued: new Set(), goId: 0 };
+    c.party = p;
+    this.parties.set(code, p);
+    this.partyCast(p);
+  }
+
+  pjoin(c, m) {
+    if (c.party || c.state !== "new") return this.fail(c, "이미 파티에 있어요");
+    const p = this.parties.get(str(m.code, 8).toUpperCase().trim());
+    if (!p) return this.fail(c, "없는 파티 코드예요. 코드를 다시 확인해 주세요.");
+    if (p.busy) return this.fail(c, "지금 매칭 중인 파티예요. 잠시 뒤 다시 들어와 주세요.");
+    if (p.members.length >= PARTY_MAX) return this.fail(c, "파티가 가득 찼어요 (최대 5명).");
+    if (str(m.v, 24) !== p.v) return this.fail(c, `게임 버전이 파티장과 달라요 (파티장 ${p.v || "?"}). 업데이트해 주세요.`);
+    c.isParty = true;
+    c.nick = str(m.nick, 16) || "공룡";
+    c.version = p.v;
+    c.party = p;
+    p.members.push(c);
+    this.partyCast(p);
+  }
+
+  partyRemove(c) {
+    const p = c.party;
+    if (!p) return;
+    c.party = null;
+    const i = p.members.indexOf(c);
+    if (i >= 0) p.members.splice(i, 1);
+    if (p.busy) this.partyAbort(p, "파티원이 파티를 나갔어요", null);
+    if (!p.members.length) { this.parties.delete(p.code); return; }
+    if (p.leader === c) p.leader = p.members[0];
+    this.partyCast(p);
+  }
+
+  pkick(c, m) {
+    const p = c.party;
+    if (!p || p.leader !== c || p.busy) return;
+    const t = p.members[Number(m.i)];
+    if (!t || t === c) return;
+    t.send({ t: "pclosed", msg: "파티에서 내보내졌어요" });
+    t.party = null;
+    p.members.splice(p.members.indexOf(t), 1);
+    this.partyCast(p);
+  }
+
+  // 파티장이 «시작» — 모든 파티원에게 알려 각자 대기열(대격돌) · 로비(대난투극)에 들어가게 함
+  pgo(c, m) {
+    const p = c.party;
+    if (!p || p.leader !== c) return;
+    if (p.busy) return this.fail(c, "이미 매칭을 시작했어요");
+    const game = str(m.game, 8), n = p.members.length;
+    let go = null;
+    if (game === "clash") {
+      const size = Number(m.size), mode = str(m.mode, 16);
+      if (![3, 5].includes(size) || !MODES.includes(mode)) return this.fail(c, "파티는 3:3 · 5:5 에서만 쓸 수 있어요.");
+      if (n > size) return this.fail(c, `파티 인원(${n}명)이 ${size}:${size} 보다 많아요.`);
+      go = { game, size, mode, map: str(m.map, 24) };
+    } else if (game === "brawl") {
+      go = { game, size: 5, mode: "brawl", map: "" };
+    } else return this.fail(c, "지원하지 않는 방식이에요.");
+    p.busy = true; p.go = go; p.goAt = this.now(); p.goId++; p.queued = new Set();
+    for (const x of p.members) x.send({ t: "pgo", id: p.goId, n, ...go });
+    this.partyCast(p);
+  }
+
+  pidle(c) {
+    const p = c.party;
+    if (!p || !p.busy) return;
+    this.partyAbort(p, null, null);
+  }
+
+  partyIdle(p) {
+    p.busy = false; p.go = null; p.queued.clear();
+    this.partyCast(p);
+  }
+
+  // 파티 매칭을 접음 — 대기열에 들어와 있던 파티원을 모두 빼고(알림), 파티는 다시 쉬는 상태로
+  partyAbort(p, msg, except) {
+    for (const c of [...p.queued]) {
+      p.queued.delete(c);
+      if (c === except) continue;
+      if (c.state === "queue") {
+        this.leaveQueue(c); c.state = "new"; c.group = null;
+        if (msg) c.send({ t: "error", msg });
+      }
+    }
+    if (except) { except.group = null; }
+    if (p.busy && msg) for (const x of p.members) x.send({ t: "pabort", msg });
+    if (p.busy) this.partyIdle(p);
+  }
+
+  partyExpire(now) {
+    for (const p of this.parties.values()) {
+      if (!p.busy) continue;
+      if (p.queued.size < p.members.length && now - p.goAt > PARTY_PENDING_MS && p.go && p.go.game === "clash") this.partyAbort(p, "파티원이 모두 매칭에 들어오지 못했어요", null);
+      else if (now - p.goAt > PARTY_BUSY_MS) this.partyIdle(p);
+    }
+  }
+
+  // 대난투극 로비가 «이 코드 파티가 지금 시작했나 · 몇 명인가» 를 물어봄
+  partyInfo(code) {
+    const p = this.parties.get(str(code, 8).toUpperCase());
+    if (!p) return { ok: false };
+    return { ok: true, code: p.code, n: p.members.length, busy: p.busy, game: p.go ? p.go.game : null, id: p.goId };
+  }
+
+  // ───── 시계: TICK_MS 마다 호출
   tick() {
     const now = this.now();
     if (now - this.lastMatchCheck >= 500) { this.lastMatchCheck = now; this.matchmake(); }
@@ -235,7 +462,7 @@ export class ClashHall {
         while (now >= room.nextTurn && sent < 4) {
           const cmds = room.cmds; room.cmds = [];
           const msg = cmds.length ? { t: "T", n: room.turn, c: cmds } : { t: "T", n: room.turn };
-          room.turn++; room.nextTurn += TURN_MS; sent++;
+          room.turn++; room.nextTurn += room.turnMs; sent++;
           for (const p of room.players) if (!p.gone) p.send(msg);
         }
       }
