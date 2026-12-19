@@ -133,6 +133,7 @@ export class Community extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
+    this.storage = ctx.storage;
     this.sql = ctx.storage.sql;
     this.hits = new Map();
     this.sql.exec(`
@@ -278,8 +279,40 @@ export class Community extends DurableObject {
     return !!key && !!this.env.ADMIN_HASH && (await sha256(key)) === this.env.ADMIN_HASH;
   }
 
+  eraseAccount(aid) {
+    this.plazaMigrate();
+    this.pvpMigrate();
+    const sql = this.sql;
+    this.storage.transactionSync(() => {
+      sql.exec("DELETE FROM images WHERE post_id IN (SELECT id FROM posts WHERE aid=?)", aid);
+      sql.exec("DELETE FROM likes WHERE post_id IN (SELECT id FROM posts WHERE aid=?)", aid);
+      sql.exec("UPDATE posts SET likes=MAX(0,likes-1) WHERE id IN (SELECT post_id FROM likes WHERE ip=?)", "a:"+aid);
+      sql.exec("DELETE FROM likes WHERE ip=?", "a:"+aid);
+      sql.exec("UPDATE posts SET comments=MAX(0,comments-(SELECT count(*) FROM comments WHERE post_id=posts.id AND aid=? AND hidden=0)) WHERE id IN (SELECT post_id FROM comments WHERE aid=?)", aid, aid);
+      sql.exec("DELETE FROM comments WHERE aid=?", aid);
+      sql.exec("DELETE FROM chat WHERE aid=?", aid);
+      sql.exec("DELETE FROM posts WHERE aid=?", aid);
+      for (const {uid} of sql.exec("SELECT uid FROM pvp_players WHERE aid=?", aid).toArray()) {
+        sql.exec("DELETE FROM pvp_log WHERE atk=? OR def=?", uid, uid);
+        for (const t of ["pvp_sel","pvp_member","pvp_claim","pvp_players"])
+          sql.exec(`DELETE FROM ${t} WHERE uid=?`, uid);
+        for (const r of sql.exec("SELECT month,data FROM pvp_league WHERE instr(data,?)>0", uid).toArray()) {
+          const d = JSON.parse(r.data);
+          d.reps = d.reps.filter(x => x.uid !== uid);
+          sql.exec("UPDATE pvp_league SET data=? WHERE month=?", JSON.stringify(d), r.month);
+        }
+      }
+    });
+    return json({ok:true});
+  }
+
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.hostname === "internal" && url.pathname === "/erase-account" && req.method === "POST") {
+      const {aid} = await req.json();
+      if (!aid) return json({ok:false}, 400);
+      return this.eraseAccount(aid);
+    }
     const ip = req.headers.get("x-ip") || "0.0.0.0";
     const p = url.pathname.replace(/^\/api/, "");
     const m = req.method;
@@ -534,27 +567,29 @@ export class Community extends DurableObject {
     const me = async () => {
       const uid = String(q("uid") || ""), key = String(q("key") || "");
       if (!uid || !key) return null;
+      const hash = await sha256(key);
       const r = this.sql.exec("SELECT * FROM pvp_players WHERE uid=?", uid).toArray()[0];
-      return r && r.keyhash === (await sha256(key)) ? r : null;
+      return r && r.keyhash === hash ? r : null;
     };
     const pub = (r) => ({ uid: r.uid, nick: r.nick, rating: r.rating, wins: (r.wins | 0) + (r.dwins | 0), losses: (r.losses | 0) + (r.dlosses | 0),   // 전적 = 공격 + 방어
       awins: r.wins | 0, alosses: r.losses | 0, power: r.power, region: r.region || null });
     if (p === "join" && m === "POST") {               // 온라인 대결 참가 — 연동된 계정마다 기록 하나 (끄고 다시 켜도 같은 기록)
+      const key = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+      const hash = await sha256(key);
       const ac = await this.acctInfo(body);
       if (!ac.ok) return json({ error: "온라인 대결은 계정 연동 후 참가할 수 있어요 (연구원 수첩 › 저장 · 복구)", need_acct: true }, 403);
       if (!ac.nick) return json({ error: "먼저 온라인 닉네임을 정해 주세요 (연구원 수첩 › 저장 · 복구)", need_nick: true }, 403);
-      const key = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
       const now = Date.now();
       const old = this.sql.exec("SELECT * FROM pvp_players WHERE aid=?", ac.aid).toArray()[0];
       if (old) {                                       // 예전 기록 되살리기 (점수 · 전적 · 지역 그대로, 새 열쇠)
-        this.sql.exec("UPDATE pvp_players SET keyhash=?, hidden=0, nick=?, updated=? WHERE uid=?", await sha256(key), ac.nick, now, old.uid);
+        this.sql.exec("UPDATE pvp_players SET keyhash=?, hidden=0, nick=?, updated=? WHERE uid=?", hash, ac.nick, now, old.uid);
         return json({ uid: old.uid, key, rating: old.rating, region: old.region, restored: true });
       }
       let w; if ((w = this.tooFast(ip, "pvpjoin", P.joinGap))) return json({ error: `${w}초 뒤에 다시 해 주세요` }, 429);
       const region = REGIONS.includes(body.region) ? body.region : null;
       const uid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
       this.sql.exec("INSERT INTO pvp_players(uid,keyhash,nick,ip,created,updated,day,region,region_month,aid) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        uid, await sha256(key), ac.nick, ip, now, now, today, region, null, ac.aid);     // 처음 고른 지역은 «바꾸기 1회»에 안 셈
+        uid, hash, ac.nick, ip, now, now, today, region, null, ac.aid);     // 처음 고른 지역은 «바꾸기 1회»에 안 셈
       return json({ uid, key, rating: 1000, region });
     }
     if (p === "leave" && m === "POST") {               // 온라인 대결 끄기 — 랭킹 · 상대 목록에서 빠짐 (기록은 계정에 남아 다시 켜면 이어짐)
@@ -635,6 +670,8 @@ export class Community extends DurableObject {
         wallet = await res.json();
         if (!res.ok) return json({ error: wallet.error || "계정 지갑에 넣지 못했어요", relogin_acct: !!wallet.relogin }, res.status);
       }
+      if (!this.sql.exec("SELECT 1 FROM pvp_players WHERE uid=?", r.uid).toArray().length)
+        return json({error:"대결 기록을 찾을 수 없어요", relogin:true}, 401);
       this.sql.exec("INSERT INTO pvp_claim(month,uid) VALUES(?,?)", mon, r.uid);
       return json({ ok: true, reward, wallet });
     }
@@ -659,6 +696,8 @@ export class Community extends DurableObject {
       if (!team.length) return json({ error: "올릴 공룡이 없어요" }, 400);
       const power = team.reduce((a, d) => a + Math.floor(d.hp * 0.5 + d.atk * 3 + d.df * 2), 0);
       const ac = await this.acctInfo(body);
+      if (!this.sql.exec("SELECT 1 FROM pvp_players WHERE uid=?", r.uid).toArray().length)
+        return json({error:"대결 기록을 찾을 수 없어요", relogin:true}, 401);
       if (ac.ok && !r.aid && !this.sql.exec("SELECT 1 FROM pvp_players WHERE aid=?", ac.aid).toArray().length) {
         this.sql.exec("UPDATE pvp_players SET aid=? WHERE uid=?", ac.aid, r.uid);      // 예전(연동 전) 기록을 계정에 묶음
         r.aid = ac.aid;

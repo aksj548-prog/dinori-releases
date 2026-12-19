@@ -263,24 +263,17 @@ async function suspend(A, S, b, ip) {
 }
 // 계정 삭제: 지갑 · 저장 · 닉네임 · 연동 · 제재 · 받은 우편을 지움. 입출금 기록(wlog)은 환불 · 분쟁 확인용으로 남겨 둠
 //  · 제재 중인 계정이거나 «재가입 차단»을 켜면, 같은 스팀 · 구글 · 네이버 로그인으로 새 계정을 못 만들어요 (삭제로 제재를 피하는 길 막기)
-function deleteAccount(A, S, b, ip) {
+async function deleteAccount(A, S, b, ip) {
   const aid = clean(b.aid, 64), reason = clean(b.reason, 80);
   if (!reason) return json({ error: "사유를 적어 주세요" }, 400);
   const a = A.sql.exec("SELECT aid, name, created, seen FROM acct WHERE aid=?", aid).toArray()[0];
   if (!a) return json({ error: "없는 계정이에요" }, 404);
   if (clean(b.confirm, 64) !== aid) return json({ error: "확인을 위해 계정 번호를 그대로 입력해 주세요" }, 400);
-  const nk = A.sql.exec("SELECT nick FROM nicks WHERE aid=?", aid).toArray()[0];
   const idents = A.sql.exec("SELECT provider, pid FROM ident WHERE aid=?", aid).toArray();
-  const w = A.sql.exec("SELECT crystal, sp_amber, enh_stone, awaken_stone, phoenix_feather FROM wallet WHERE aid=?", aid).toArray()[0] || {};
-  const nsave = A.sql.exec("SELECT COUNT(*) n FROM saves WHERE aid=?", aid).one().n;
-  const sp = suspendedInfo(A, aid);
-  const block = !!b.block || !!sp;
-  const now = Date.now();
-  if (block) for (const i of idents) A.sql.exec("INSERT OR IGNORE INTO ops_block(provider,pid,reason,by,created,aid) VALUES(?,?,?,?,?,?)", i.provider, i.pid, reason, S.name, now, aid);
-  for (const t of ["ident", "saves", "wallet", "nicks", "suspend", "mail_claim"]) A.sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
-  A.sql.exec("DELETE FROM mail WHERE aid=?", aid);                       // 이 계정에게만 간 우편 (전체 우편은 그대로)
-  A.sql.exec("DELETE FROM acct WHERE aid=?", aid);                       // 토큰이 같이 사라져서 게임은 바로 로그아웃돼요
-  audit(A, S, "delete_account", aid, { name: a.name, nick: nk ? nk.nick : null, providers: idents.map(i => i.provider), created: a.created, seen: a.seen, wallet: w, saves: nsave, suspended: !!sp, blocked: block, reason }, ip);
+  const block = !!b.block || !!suspendedInfo(A, aid);
+  await A.eraseAccount(aid);
+  if (block) for (const i of idents) A.sql.exec("INSERT OR IGNORE INTO ops_block(provider,pid,reason,by,created,aid) VALUES(?,?,?,?,?,?)", i.provider, i.pid, reason, S.name, Date.now(), "");
+  audit(A, S, "delete_account", "", { blocked: block }, ip);
   return json({ ok: true, blocked: block });
 }
 function unblock(A, S, b, ip) {

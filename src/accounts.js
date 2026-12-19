@@ -81,6 +81,11 @@ export class Accounts extends DurableObject {
     `);
     try { this.sql.exec("ALTER TABLE wallet ADD COLUMN enh_stone INTEGER DEFAULT 0"); } catch (e) { /* 이미 있음 */ }
     for (const c of ["awaken_stone", "phoenix_feather"]) { try { this.sql.exec(`ALTER TABLE wallet ADD COLUMN ${c} INTEGER DEFAULT 0`); } catch (e) { /* 이미 있음 */ } }
+    this.storage = ctx.storage;
+    this.deleting = new Set();
+    this.sql.exec("CREATE TABLE IF NOT EXISTS once_codes(code TEXT PRIMARY KEY)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS once_key(id INTEGER PRIMARY KEY, secret TEXT NOT NULL)");
+    this.sql.exec("INSERT OR IGNORE INTO once_key VALUES(1, ?)", rid());
     this.last = new Map();
     opsInit(this);
     mailInit(this);
@@ -98,6 +103,10 @@ export class Accounts extends DurableObject {
       if (p === "/auth/test" && this.env.TEST_AUTH) {    // 로컬 시험 전용 (실서버엔 TEST_AUTH 없음)
         const s = url.searchParams.get("s"), ss = this.sql.exec("SELECT * FROM sess WHERE s=?", s).toArray()[0];
         return this.finish("steam", url.searchParams.get("pid"), "스팀", ss, s);
+      }
+      if (url.hostname === "internal" && url.pathname === "/internal/active" && req.method === "POST") {
+        const {aids} = await req.json();
+        return json({aids:aids.filter(id => id && !this.deleting.has(id) && this.sql.exec("SELECT 1 FROM acct WHERE aid=?", id).toArray().length)});
       }
       if (p === "/internal/credit" && req.method === "POST") {   // 다른 서버 코드(천하통일 리그 보상)만 부름 — 밖에서는 이 주소로 못 들어옴
         const b = await req.json().catch(() => ({}));
@@ -135,7 +144,17 @@ export class Accounts extends DurableObject {
       if (p === "/acct/unlink" && req.method === "POST") {
         const n = this.sql.exec("SELECT COUNT(*) n FROM ident WHERE aid=?", a.aid).one().n;
         if (n <= 1) return json({ error: "연동된 계정이 하나뿐이라 끊을 수 없어요 (계정 삭제를 쓰세요)" }, 400);
-        this.sql.exec("DELETE FROM ident WHERE aid=? AND provider=?", a.aid, String(body.provider || ""));
+        const provider = String(body.provider || "");
+        const id = this.sql.exec("SELECT pid FROM ident WHERE aid=? AND provider=?", a.aid, provider).toArray()[0];
+        if (id) {
+          const code = await this.onceCode("free", provider, id.pid);
+          this.assertActive(a.aid);
+          if (this.sql.exec("SELECT COUNT(*) n FROM ident WHERE aid=?", a.aid).one().n <= 1)
+            return json({error:"마지막 연동은 해제할 수 없어요"}, 400);
+          if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + a.aid).toArray().length)
+            this.sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", code);
+          this.sql.exec("DELETE FROM ident WHERE aid=? AND provider=?", a.aid, provider);
+        }
         return this.me(a);
       }
       if (p === "/acct/nick/check" && req.method === "GET") {
@@ -163,7 +182,7 @@ export class Accounts extends DurableObject {
       if (p === "/acct/wallet/free" && req.method === "POST") return this.freeSummon(a.aid);
       if (p === "/acct/wallet/attend" && req.method === "POST") return this.attendPaid(a.aid, body);   // v1.0.50 현장 근무 일지 유료 칸   // v1.0.46 특수종 첫 소환 무료 (계정당 한 번)
       if (p === "/acct/delete" && req.method === "POST") {      // 계정 · 클라우드 저장 전부 삭제
-        for (const t of ["ident", "saves", "acct", "wallet", "nicks"]) this.sql.exec(`DELETE FROM ${t} WHERE aid=?`, a.aid);
+        await this.eraseAccount(a.aid);
         return json({ ok: true });
       }
       return json({ error: "없는 주소예요" }, 404);
@@ -172,11 +191,62 @@ export class Accounts extends DurableObject {
     }
   }
 
+  // 로그인 및 결제 중복 판별용. 탈퇴 후에는 원본 식별자, 시각, 계정 번호 없이 코드만 보관.
+  async onceCode(...parts) {
+    const enc = new TextEncoder();
+    const secret = this.sql.exec("SELECT secret FROM once_key WHERE id=1").one().secret;
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret), {name:"HMAC", hash:"SHA-256"}, false, ["sign"]);
+    const bytes = await crypto.subtle.sign("HMAC", key, enc.encode(JSON.stringify(parts)));
+    return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  used(code) {
+    return !!this.sql.exec("SELECT 1 FROM once_codes WHERE code=?", code).toArray().length;
+  }
+
+  async eraseAccount(aid) {
+    if (this.deleting.has(aid)) throw new Error("계정 삭제 처리 중이에요");
+    this.deleting.add(aid);
+    const sql = this.sql;
+    try {
+      const codes = [];
+      if (sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + aid).toArray().length) {
+        for (const id of sql.exec("SELECT provider,pid FROM ident WHERE aid=?", aid).toArray())
+          codes.push(await this.onceCode("free", id.provider, id.pid));
+      }
+      // 스토어 consume 재시도 시 같은 구매 건의 재지급도 방지.
+      for (const row of sql.exec("SELECT ref FROM wlog WHERE aid=? AND reason LIKE 'buy:%'", aid).toArray())
+        codes.push(await this.onceCode("purchase", row.ref));
+
+      // 각 저장소의 삭제는 재시도 가능. 외부 저장소를 정리한 뒤 마지막에 로그인과 세이브를 함께 제거.
+      const nick = sql.exec("SELECT nick FROM nicks WHERE aid=?", aid).toArray()[0]?.nick;
+      for (const [ns, name] of [[this.env.COMMUNITY, "main"], [this.env.BRAWL, "lobby"]]) {
+        const response = await ns.get(ns.idFromName(name)).fetch(new Request("https://internal/erase-account", {
+          method: "POST", body: JSON.stringify({aid,nick})
+        }));
+        if (!response.ok || !(await response.json()).ok) throw new Error("일부 기록 삭제에 실패했어요. 다시 시도해 주세요");
+      }
+      this.storage.transactionSync(() => {
+        for (const code of codes) sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", code);
+        sql.exec("DELETE FROM sess WHERE link_aid=? OR json_extract(result,'$.aid')=?", aid, aid);
+        sql.exec("DELETE FROM mail_claim WHERE mid IN (SELECT id FROM mail WHERE aid=?)", aid);
+        for (const t of ["mail_claim", "mail", "suspend", "saves", "wallet", "wlog", "nicks", "ident", "acct"])
+          sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
+        sql.exec("UPDATE ops_audit SET target='', detail='{}' WHERE target=? OR instr(detail,?)>0", aid, aid);
+      });
+      this.last.delete(aid);
+    } finally {
+      this.deleting.delete(aid);
+    }
+  }
+
   async auth(q) {
     const aid = String(q.aid || ""), tok = String(q.token || "");
     if (!aid || !tok) return null;
+    const hash = await sha256(tok);
     const r = this.sql.exec("SELECT * FROM acct WHERE aid=?", aid).toArray()[0];
-    return r && r.tokhash === (await sha256(tok)) ? r : null;
+    if (this.deleting.has(aid)) throw new Error("계정 삭제를 처리하고 있어요");
+    return r && r.tokhash === hash ? r : null;
   }
 
   // 게임이 연 브라우저 → 각 회사 로그인 화면으로
@@ -249,10 +319,16 @@ export class Accounts extends DurableObject {
   }
 
   async finish(prov, pid, pname, ss, s) {
+    const token = rid(32);
+    const [hash, code] = await Promise.all([sha256(token), this.onceCode("free", prov, String(pid))]);
+    if (!ss || !this.sql.exec("SELECT 1 FROM sess WHERE s=? AND result IS NULL", s).toArray().length)
+      return page("로그인 만료", "게임에서 다시 로그인해 주세요.", false);
     if (isBlocked(this, prov, pid)) return page("이용할 수 없어요", "이 로그인으로는 다이노리 계정을 만들거나 연결할 수 없어요. 문의가 필요하면 홈페이지 커뮤니티에 남겨 주세요.", false);
     const now = Date.now();
     const had = this.sql.exec("SELECT aid FROM ident WHERE provider=? AND pid=?", prov, pid).toArray()[0];
     let aid;
+    if (this.deleting.has(had?.aid) || this.deleting.has(ss.link_aid))
+      return page("계정 삭제 중", "잠시 후 다시 시도해 주세요.", false);
     if (ss.link_aid) {                                   // 다른 로그인 추가
       if (had && had.aid !== ss.link_aid) return page("이미 다른 계정", `이 ${PROV[prov]} 계정은 이미 다른 다이노리 계정에 연동돼 있어요.`, false);
       aid = ss.link_aid;
@@ -264,8 +340,10 @@ export class Accounts extends DurableObject {
       this.sql.exec("INSERT INTO acct(aid,tokhash,name,created,seen) VALUES(?,?,?,?,?)", aid, "", pname, now, now);
       this.sql.exec("INSERT INTO ident(provider,pid,aid,name,created) VALUES(?,?,?,?,?)", prov, pid, aid, pname, now);
     }
-    const token = rid(32);                               // 이 PC 용 새 토큰 (예전 토큰은 무효)
-    this.sql.exec("UPDATE acct SET tokhash=?, seen=? WHERE aid=?", await sha256(token), now, aid);
+    if (this.used(code))
+      this.sql.exec("INSERT OR IGNORE INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)",
+                    "free_summon:" + aid, aid, "crystal", 0, "free_summon", now);
+    this.sql.exec("UPDATE acct SET tokhash=?, seen=? WHERE aid=?", hash, now, aid);
     this.sql.exec("UPDATE sess SET result=? WHERE s=?", JSON.stringify({ aid, token, provider: prov, created: !had && !ss.link_aid }), s);
     return page("연동 완료!", `${PROV[prov]} 계정으로 다이노리에 연결했어요. 게임으로 돌아가 주세요.`);
   }
@@ -285,7 +363,7 @@ export class Accounts extends DurableObject {
       .map(x => ({ slot: x.slot, meta: JSON.parse(x.meta || "{}"), created: x.created, size: x.n }));
     const nk = this.sql.exec("SELECT nick FROM nicks WHERE aid=?", a.aid).toArray()[0];
     const sp = suspendedInfo(this, a.aid);
-    return json({ aid: a.aid, providers: ids.map(x => x.provider), saves: sv, nick: nk ? nk.nick : null, suspended: sp ? { until: sp.until, reason: sp.reason } : null });
+    return json({ accountStorage: 1, aid: a.aid, providers: ids.map(x => x.provider), saves: sv, nick: nk ? nk.nick : null, suspended: sp ? { until: sp.until, reason: sp.reason } : null });
   }
 
   // 운영자 도구가 쓰는 도우미 (순환 import 를 피해 여기서 넘겨 줌)
@@ -302,12 +380,16 @@ export class Accounts extends DurableObject {
 
   putSave(a, body) {
     const now = Date.now() / 1000, last = this.last.get(a.aid) || 0;
-    if (now - last < SAVE_GAP) return json({ error: `${Math.ceil(SAVE_GAP - (now - last))}초 뒤에 다시 저장해 주세요` }, 429);
+    const cur = this.sql.exec("SELECT * FROM saves WHERE aid=? AND slot=0", a.aid).toArray()[0];
+    if (cur && cur.data === body.data) return json({ok:true, created:cur.created, size:cur.data.length});
+    if (body.initial === true && cur) return json({error:"이미 계정 저장이 있어요. 다시 로그인해 주세요"}, 409);
+    const gap = body.final === true ? 1 : SAVE_GAP;
+    const retry = Math.ceil(gap - (now - last));
+    if (retry > 0) return json({error: retry + "초 뒤에 다시 저장해 주세요", retryAfter:retry}, 429);
     const data = String(body.data || "");
     if (!data || data.length > SAVE_MAX || !/^[A-Za-z0-9+/=]+$/.test(data)) return json({ error: "세이브가 비었거나 너무 커요" }, 400);
     const meta = { ver: String(body.ver || "").slice(0, 16), player: String(body.player || "").slice(0, 24), dinos: body.dinos | 0, power: body.power | 0, pc: String(body.pc || "").slice(0, 24) };
     this.last.set(a.aid, now);
-    const cur = this.sql.exec("SELECT * FROM saves WHERE aid=? AND slot=0", a.aid).toArray()[0];
     if (cur) this.sql.exec("INSERT OR REPLACE INTO saves(aid,slot,data,meta,created) VALUES(?,1,?,?,?)", a.aid, cur.data, cur.meta, cur.created);   // 직전 판 보관
     this.sql.exec("INSERT OR REPLACE INTO saves(aid,slot,data,meta,created) VALUES(?,0,?,?,?)", a.aid, data, JSON.stringify(meta), Date.now());
     return json({ ok: true, created: Date.now(), size: data.length });
@@ -451,6 +533,11 @@ export class Accounts extends DurableObject {
     return true;
   }
 
+  assertActive(aid) {
+    if (this.deleting.has(aid) || !this.sql.exec("SELECT 1 FROM acct WHERE aid=?", aid).toArray().length)
+      throw new Error("삭제된 계정이에요");
+  }
+
   async purchase(aid, body) {    // 스토어 결제 지급 — 서버가 Microsoft Store 에 실제 구매를 확인하고, 지급 뒤 «사용 완료»(consume) 보고
     const pid = String(body.pid || ""), key = String(body.key || "");
     const pk = PACKS[pid], sid = STORE_IDS[pid];
@@ -466,6 +553,7 @@ export class Accounts extends DurableObject {
     catch (e) { return json({ error: "결제 서버와 연결하지 못했어요 — 잠시 뒤 다시 지급돼요" }, 502); }
     if (q.status === 401 || q.status === 403) return json({ error: "스토어 사용자 확인이 만료됐어요", need_key: true }, 400);
     if (q.status !== 200) return json({ error: "결제 확인에 실패했어요 — 잠시 뒤 다시 지급돼요" }, 502);
+    this.assertActive(aid);
     const items = (q.body.items || []).filter(it => it.productId === sid && it.status === "Active");
     if (!items.length) {
       const done = this.sql.exec("SELECT 1 FROM wlog WHERE aid=? AND reason=? LIMIT 1", aid, `buy:${pid}`).toArray().length;
@@ -474,20 +562,26 @@ export class Accounts extends DurableObject {
     let n = 0, again = 0;
     for (const it of items) {                     // 지급 먼저 기록(ref = 스토어 거래 번호) → 그다음 consume (실패해도 ref 가 있어 두 번 지급 안 됨)
       const ref = `buy:${pid}:${it.transactionId}`;
-      if (this.grantPack(aid, pid, ref)) n++; else again++;
+      const paid = this.used(await this.onceCode("purchase", ref));
+      this.assertActive(aid);
+      if (!paid && this.grantPack(aid, pid, ref)) n++; else again++;
       try {
         const c = await this.msCall("consume", { beneficiary: ben, itemId: it.itemId, trackingId: it.transactionId });
         if (c.status !== 200) console.log("consume", pid, c.status, JSON.stringify(c.body).slice(0, 200));
       } catch (e) { console.log("consume err", String(e)); }
     }
+    this.assertActive(aid);
     return json({ ok: true, n, again: n === 0, consumed: true, ...this.wallet(aid) });
   }
 
-  purchaseTrust(aid, body) {     // 예전 방식(검증 없음) — IAP_TRUST=1 로컬 시험에서만
+  async purchaseTrust(aid, body) {     // 예전 방식(검증 없음) — IAP_TRUST=1 로컬 시험에서만
     const pid = String(body.pid || ""), tx = String(body.tx || "");
     const pk = PACKS[pid];
     if (!pk || !/^[a-f0-9]{16,64}$/.test(tx)) return json({ error: "잘못된 구매 정보" }, 400);
     const ref = `buy:${pid}:${tx}`;
+    const paid = this.used(await this.onceCode("purchase", ref));
+    this.assertActive(aid);
+    if (paid) return json({ok:true, again:true, ...this.wallet(aid)});
     if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", ref).toArray().length) return json({ ok: true, again: true, ...this.wallet(aid) });
     if (pk.once && this.wallet(aid).bought_once.includes(pid)) return json({ ok: true, again: true, once_used: true, ...this.wallet(aid) });
     this.wallet(aid);

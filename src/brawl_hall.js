@@ -54,6 +54,7 @@ export class BrawlHall extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
+    this.storage = ctx.storage;
     this.sql = ctx.storage.sql;
     this.q = [];                  // 로비 대기열 [{ws, aid, nick, units, power, joined}]
     this.deadline = 0;
@@ -64,11 +65,46 @@ export class BrawlHall extends DurableObject {
   async fetch(req) {
     const url = new URL(req.url);
     const p = url.pathname;
+    if (url.hostname === "internal" && p === "/erase-account" && req.method === "POST") {
+      const {aid, nick} = await req.json();
+      if (!aid) return Response.json({ok:false}, {status:400});
+      this.rankTable();
+      this.dailyTables();
+      this.storage.transactionSync(() => {
+        const old = this.sql.exec("SELECT nick FROM brawl_rank WHERE aid=?", aid).toArray()[0]?.nick;
+        this.sql.exec("DELETE FROM brawl_rank WHERE aid=?", aid);
+        this.sql.exec("DELETE FROM brawl_daily WHERE aid=?", aid);
+        // 구버전 전투 요약은 닉네임만 기록했다. 다른 참가자 이름과 경기 결과는 유지한다.
+        for (const name of new Set([old, nick].filter(Boolean))) {
+          const rows = this.sql.exec("SELECT id,data FROM brawl_log WHERE instr(data,?)>0", JSON.stringify(name)).toArray();
+          for (const row of rows) {
+            const data = JSON.parse(row.data);
+            if (!Array.isArray(data.humans) || !data.humans.includes(name)) continue;
+            data.humans = data.humans.filter(h => h !== name);
+            this.sql.exec("UPDATE brawl_log SET data=? WHERE id=?", JSON.stringify(data), row.id);
+          }
+        }
+      });
+      for (const x of this.q.filter(x => x.aid === aid)) { try { x.ws.close(1000); } catch {} }
+      this.q = this.q.filter(x => x.aid !== aid);
+      return Response.json({ok:true});
+    }
     if (p === "/api/brawl/lobby") return this.lobbyWs(req);
     if (p === "/internal/brawl/init") return this.roomInit(await req.json());
-    if (p === "/internal/brawl/reward") return this.rewardCheck(await req.json());
+    if (p === "/internal/brawl/reward" || p === "/internal/brawl/rank") {
+      const body = await req.json();
+      // 계정 삭제 전에 시작한 경기의 결과로 랭킹이나 일일 제한이 되살아나지 않도록 한다.
+      const aids = body.aids || (body.list || []).map(e => e.aid);
+      const ns = this.env.ACCOUNTS;
+      const r = await ns.get(ns.idFromName("main")).fetch(new Request("https://internal/internal/active", {
+        method:"POST", body: JSON.stringify({aids})
+      }));
+      const live = new Set((await r.json()).aids);
+      if (this.env.BRAWL_DEV === "1") for (const id of aids) if (id?.startsWith("dev:")) live.add(id);
+      if (p === "/internal/brawl/rank") return this.rankApply({...body,list:body.list.filter(e => live.has(e.aid))});
+      return this.rewardCheck({...body,aids:aids.filter(aid => live.has(aid))});
+    }
     if (p.startsWith("/api/brawl/room/")) return this.roomWs(req, url);
-    if (p === "/internal/brawl/rank") return this.rankApply(await req.json());
     if (p === "/api/brawl/rank" && req.method === "POST") return this.rankList(await req.json().catch(() => ({})));
     if (p === "/api/brawl/status") return Response.json({ waiting: this.q.length, left: this.left() });
     return new Response("not found", { status: 404 });
@@ -215,9 +251,13 @@ export class BrawlHall extends DurableObject {
   }
 
   // 하루 보상 판 수 — 로비 DO 하나에 기록 (방이 끝날 때 물어봄)
-  rewardCheck(body) {
+  dailyTables() {
     this.sql.exec("CREATE TABLE IF NOT EXISTS brawl_daily(day TEXT, aid TEXT, n INTEGER, PRIMARY KEY(day, aid))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS brawl_log(id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, created INTEGER, data TEXT)");
+  }
+
+  rewardCheck(body) {
+    this.dailyTables();
     const day = kstDay(), ok = {};
     for (const aid of body.aids || []) {
       const r = this.sql.exec("SELECT n FROM brawl_daily WHERE day=? AND aid=?", day, aid).toArray()[0];
@@ -225,7 +265,8 @@ export class BrawlHall extends DurableObject {
       ok[aid] = n < DAILY;
       if (ok[aid]) this.sql.exec("INSERT OR REPLACE INTO brawl_daily(day, aid, n) VALUES(?,?,?)", day, aid, n + 1);
     }
-    this.sql.exec("INSERT INTO brawl_log(room, created, data) VALUES(?,?,?)", body.room || "", Date.now(), JSON.stringify(body.summary || {}));
+    const {humans, ...summary} = body.summary || {};
+    this.sql.exec("INSERT INTO brawl_log(room, created, data) VALUES(?,?,?)", body.room || "", Date.now(), JSON.stringify(summary));
     return Response.json({ ok, daily: DAILY });
   }
 
