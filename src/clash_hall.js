@@ -30,6 +30,15 @@ const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const str = (v, n) => String(v ?? "").slice(0, n);
 
+// 로딩 화면 전용. 클라이언트가 보낸 표시값으로 팀을 나누거나 승점을 바꾸지 않는다.
+function cardRank(rank) {
+  const tier = rank?.tier, division = rank?.division;
+  if (!Number.isInteger(tier) || !Number.isInteger(division)) return null;
+  if (tier === -1 && division === 0) return { tier, division };
+  if (tier < 0 || tier > 7 || division < 1 || division > 4) return null;
+  return { tier, division: tier === 7 ? 1 : division };
+}
+
 // ───── 팀 나누기 도우미 (대난투극 로비도 가져다 씀) — 파티는 쪼개지 않고 한 팀에
 // sizes 를 두 팀(각각 cap 명 이하)으로 나눌 수 있나
 export function canSplit(sizes, cap) {
@@ -77,6 +86,7 @@ export class ClashHall {
     this.lastMatchCheck = 0;
     this.parties = new Map();  // 파티 코드 → {code, members:[client], leader, v, busy, go, goAt, queued:Set}
     this.partySeq = 0;
+    this.listeners = new Map();
   }
 
   // ───── 접속
@@ -88,6 +98,7 @@ export class ClashHall {
 
   disconnect(c) {
     this.clients.delete(c);
+    this.unlisten(c);
     this.leaveQueue(c);
     if (c.group && !c.room) this.partyAbort(c.group, "파티원이 매칭에서 나갔어요", c);
     if (c.party) this.partyRemove(c);
@@ -106,6 +117,11 @@ export class ClashHall {
     switch (m.t) {
       case "join": return this.join(c, m);
       case "leave": return this.leave(c);
+      case "plisten": return this.listen(c, m);
+      case "pinvite": return this.invite(c, m);
+      case "panswer": return this.answer(c, m);
+      case "pchat": return this.chat(c, m);
+      case "pconfig": case "pleader": case "pready": return this.updateParty(c, m);
       case "pcreate": return this.pcreate(c, m);
       case "pjoin": return this.pjoin(c, m);
       case "pleave": return this.partyRemove(c);
@@ -132,11 +148,18 @@ export class ClashHall {
       party = this.parties.get(str(m.party, 8).toUpperCase());
       if (!party || !party.busy || !party.go || party.go.game !== "clash") return this.fail(c, "파티 정보가 맞지 않아요. 파티장이 다시 시작해 주세요.");
       if (size < 2 || size !== party.go.size || mode !== party.go.mode) return this.fail(c, "파티가 정한 방식과 달라요.");
+      if (party.modern) {
+        const member = party.members.find(x => x.pass && x.pass === m.pass);
+        if (!member || party.v !== m.v || party.go.map !== m.map) return this.fail(c, "파티 참가 정보를 다시 확인해 주세요.");
+        member.pass = null;
+        m.nick = member.nick;
+      }
       if (party.queued.size >= party.members.length) return this.fail(c, "이미 파티원이 모두 들어왔어요.");
     }
     c.nick = str(m.nick, 16) || "공룡";
     c.aid = m.aid ?? null;
     c.size = size; c.mode = mode;
+    c.rank = cardRank(m.rank);
     c.map = str(m.map, 24);
     c.version = str(m.v, 24);
     c.kind = str(m.kind, 32);
@@ -271,7 +294,7 @@ export class ClashHall {
     if (room.phase !== "draft") return;
     room.phase = "loading";
     room.readyEnd = this.now() + READY_MS;
-    const players = room.players.filter((p) => !p.gone).map((p) => ({ team: p.team, slot: p.slot, nick: p.nick, kind: p.pickKind, instincts: p.instincts, runes: p.runes }));
+    const players = room.players.filter((p) => !p.gone).map((p) => ({ team: p.team, slot: p.slot, nick: p.nick, rank: p.rank, kind: p.pickKind, instincts: p.instincts, runes: p.runes }));
     for (const p of room.players) if (!p.gone) p.send({ t: "start", size: room.size, mode: room.mode, map: room.map, seed: room.seed, players, tt: room.tt });
   }
 
@@ -323,8 +346,117 @@ export class ClashHall {
   }
 
   // ───── 파티 (코드로 모은 친구 — 같은 팀으로 매칭)
+  // 파티 창에서 대기 중인 접속만 초대를 받는다. 운영에서는 계정 서버가 확인한 닉네임을 사용한다.
+  listen(c, m) {
+    if (c.party || c.state !== "new" || c.isParty || m.lobby !== 2) return;
+    c.isParty = true;
+    c.nick = str(m.nick, 16).trim();
+    c.version = str(m.v, 24);
+    c.kind = str(m.kind, 32);
+    if (!c.nick) return this.fail(c, "온라인 닉네임을 확인해 주세요.");
+    const key = c.nick.toLowerCase();
+    if (this.listeners.has(key)) return this.fail(c, "다른 창에서 초대를 받고 있어요.");
+    this.listeners.set(key, c);
+    c.send({ t: "plistening" });
+  }
+
+  unlisten(c) {
+    const key = c.nick?.toLowerCase();
+    if (this.listeners.get(key) === c) this.listeners.delete(key);
+    this.clearInvite(c);
+  }
+
+  clearInvite(c, reason) {
+    if (!c.invite) return;
+    const { party, id } = c.invite;
+    party.invites.delete(c);
+    c.invite = null;
+    if (reason) c.send({ t: "pexpired", id, msg: reason });
+  }
+
+  resetParty(p, keepInvites = false) {
+    p.rev++;
+    for (const x of p.members) x.prepared = false;
+    if (keepInvites && p.members.length < p.config.size) return;
+    for (const x of p.invites) this.clearInvite(x, "파티 구성이 바뀌었어요. 초대를 다시 받아 주세요.");
+  }
+
+  invite(c, m) {
+    const p = c.party;
+    if (!p?.modern || p.leader !== c || p.busy) return;
+    const now = this.now();
+    if (p.members.length >= p.config.size) return this.fail(c, "빈자리가 없어요.");
+    if (now < (c.nextInvite || 0)) return this.fail(c, "잠시 후 다시 초대해 주세요.");
+    c.nextInvite = now + 2000;
+    const to = this.listeners.get(str(m.nick, 16).trim().toLowerCase());
+    if (!to || to.version !== p.v || to.party || to.invite || (to.blockUntil || 0) > now ||
+        p.members.some(x => x.nick === to.nick)) return this.fail(c, "지금 초대할 수 없어요. 닉네임과 초대 대기 상태를 확인해 주세요.");
+    if (p.invites.size >= p.config.size - p.members.length) return this.fail(c, "보낸 초대의 응답을 기다리고 있어요.");
+    const id = ++this.partySeq;
+    to.invite = { id, party: p, until: now + 30000 };
+    p.invites.add(to);
+    to.send({ t: "pinvite", id, nick: c.nick, config: p.config, seconds: 30 });
+    c.send({ t: "pnotice", msg: to.nick + " 님에게 초대를 보냈어요." });
+  }
+
+  answer(c, m) {
+    const inv = c.invite;
+    if (!inv || inv.id !== m.id) return;
+    const p = inv.party;
+    if (inv.until <= this.now() || this.parties.get(p.code) !== p || p.busy)
+      return this.clearInvite(c, "초대가 만료됐어요.");
+    this.clearInvite(c);
+    if (m.accept !== true) {
+      c.blockUntil = this.now() + 10000;
+      p.leader.send({ t: "pnotice", msg: c.nick + " 님이 초대를 거절했어요." });
+      return;
+    }
+    this.pjoin(c, { code: p.code, v: c.version, nick: c.nick, kind: c.kind, lobby: 2 });
+  }
+
+  config(m, n) {
+    if (m.game === "brawl") return { game: "brawl", size: 5, mode: "brawl", map: "" };
+    const size = Number(m.size), mode = str(m.mode, 16);
+    if (m.game !== "clash" || ![3, 5].includes(size) || size < n || !MODES.includes(mode)) return null;
+    const map = mode === "aos" ? (size === 3 ? "canyon" : "rift") : (size === 3 ? "volcano" : "plain");
+    return { game: "clash", size, mode, map };
+  }
+
+  updateParty(c, m) {
+    const p = c.party;
+    if (!p?.modern || p.busy) return;
+    if (m.t === "pready") {
+      if (p.leader === c || m.rev !== p.rev || c.prepared === (m.ready === true)) return;
+      c.prepared = m.ready === true;
+    } else {
+      if (p.leader !== c || m.rev !== p.rev) return;
+      if (m.t === "pleader") {
+        const next = p.members[m.i];
+        if (!next || next === c) return;
+        p.leader = next;
+      } else {
+        const cfg = this.config(m, p.members.length);
+        if (!cfg) return this.fail(c, "파티 인원과 경기 방식을 확인해 주세요.");
+        if (cfg.size === p.config.size && cfg.mode === p.config.mode) return;
+        p.config = cfg;
+      }
+      this.resetParty(p);
+    }
+    this.partyCast(p);
+  }
+
+  chat(c, m) {
+    const p = c.party, now = this.now();
+    if (!p?.modern || (c.nextChat || 0) > now) return;
+    const text = str(m.text, 64).replace(/[\x00-\x1f\x7f]/g, " ").trim();
+    if (!text) return;
+    c.nextChat = now + 700;
+    for (const x of p.members) x.send({ t: "pchat", nick: c.nick, text });
+  }
+
   partyView(p, c) {
-    return { t: "party", code: p.code, v: p.v, members: p.members.map((x) => ({ nick: x.nick })), leader: p.members.indexOf(p.leader),
+    return { t: "party", code: p.code, v: p.v, lobby: p.modern ? 2 : 1, config: p.config, rev: p.rev,
+      members: p.members.map(x => ({ nick: x.nick, kind: x.kind, ready: x === p.leader || x.prepared })), leader: p.members.indexOf(p.leader),
       you: p.members.indexOf(c), busy: p.busy, game: p.go ? p.go.game : null };
   }
 
@@ -341,7 +473,13 @@ export class ClashHall {
     c.nick = str(m.nick, 16) || "공룡";
     c.version = str(m.v, 24);
     const p = { code, members: [c], leader: c, v: c.version, busy: false, go: null, goAt: 0, queued: new Set(), goId: 0 };
+    this.unlisten(c);
     c.party = p;
+    c.kind = str(m.kind, 32);
+    p.modern = m.lobby === 2;
+    p.config = this.config(m, 1) || this.config({ game: "clash", mode: "killrace", size: 5 }, 1);
+    p.rev = 1;
+    p.invites = new Set();
     this.parties.set(code, p);
     this.partyCast(p);
   }
@@ -351,13 +489,19 @@ export class ClashHall {
     const p = this.parties.get(str(m.code, 8).toUpperCase().trim());
     if (!p) return this.fail(c, "없는 파티 코드예요. 코드를 다시 확인해 주세요.");
     if (p.busy) return this.fail(c, "지금 매칭 중인 파티예요. 잠시 뒤 다시 들어와 주세요.");
+    if (p.modern && m.lobby !== 2) return this.fail(c, "파티에 참여하려면 게임을 업데이트해 주세요.");
+    if (p.modern && p.members.length >= p.config.size) return this.fail(c, "선택한 경기의 팀 정원이 찼어요.");
+    if (p.modern && p.members.some(x => x.nick === str(m.nick, 16))) return this.fail(c, "이미 파티에 참여했어요.");
     if (p.members.length >= PARTY_MAX) return this.fail(c, "파티가 가득 찼어요 (최대 5명).");
     if (str(m.v, 24) !== p.v) return this.fail(c, `게임 버전이 파티장과 달라요 (파티장 ${p.v || "?"}). 업데이트해 주세요.`);
     c.isParty = true;
     c.nick = str(m.nick, 16) || "공룡";
     c.version = p.v;
+    this.unlisten(c);
+    c.kind = str(m.kind, 32);
     c.party = p;
     p.members.push(c);
+    this.resetParty(p, true);
     this.partyCast(p);
   }
 
@@ -367,20 +511,23 @@ export class ClashHall {
     c.party = null;
     const i = p.members.indexOf(c);
     if (i >= 0) p.members.splice(i, 1);
+    this.resetParty(p);
+    if (p.leader === c) p.leader = p.members[0];
     if (p.busy) this.partyAbort(p, "파티원이 파티를 나갔어요", null);
     if (!p.members.length) { this.parties.delete(p.code); return; }
-    if (p.leader === c) p.leader = p.members[0];
     this.partyCast(p);
   }
 
   pkick(c, m) {
     const p = c.party;
     if (!p || p.leader !== c || p.busy) return;
+    if (p.modern && m.rev !== p.rev) return;
     const t = p.members[Number(m.i)];
     if (!t || t === c) return;
     t.send({ t: "pclosed", msg: "파티에서 내보내졌어요" });
     t.party = null;
     p.members.splice(p.members.indexOf(t), 1);
+    this.resetParty(p);
     this.partyCast(p);
   }
 
@@ -399,19 +546,29 @@ export class ClashHall {
     } else if (game === "brawl") {
       go = { game, size: 5, mode: "brawl", map: "" };
     } else return this.fail(c, "지원하지 않는 방식이에요.");
+    if (p.modern) {
+      if (p.rev !== m.rev || p.config.size !== go.size || p.config.mode !== go.mode || p.config.map !== go.map)
+        return this.fail(c, "경기 방식이 바뀌었어요. 파티에서 다시 확인해 주세요.");
+      if (p.members.some(x => x !== c && !x.prepared)) return this.fail(c, "모든 파티원이 준비해야 시작할 수 있어요.");
+      for (const x of p.invites) this.clearInvite(x, "매칭을 시작한 파티예요.");
+    }
     p.busy = true; p.go = go; p.goAt = this.now(); p.goId++; p.queued = new Set();
-    for (const x of p.members) x.send({ t: "pgo", id: p.goId, n, ...go });
+    for (const x of p.members) {
+      x.pass = p.modern && game === "clash" ? crypto.randomUUID() : null;
+      x.send({ t: "pgo", id: p.goId, n, ...go, pass: x.pass });
+    }
     this.partyCast(p);
   }
 
   pidle(c) {
     const p = c.party;
     if (!p || !p.busy) return;
-    this.partyAbort(p, null, null);
+    this.partyAbort(p, "파티 매칭이 취소됐어요.", null);
   }
 
   partyIdle(p) {
     p.busy = false; p.go = null; p.queued.clear();
+    this.resetParty(p);
     this.partyCast(p);
   }
 
@@ -432,9 +589,10 @@ export class ClashHall {
 
   partyExpire(now) {
     for (const p of this.parties.values()) {
+      for (const x of p.invites) if (x.invite.until <= now) this.clearInvite(x, "초대가 만료됐어요.");
       if (!p.busy) continue;
       if (p.queued.size < p.members.length && now - p.goAt > PARTY_PENDING_MS && p.go && p.go.game === "clash") this.partyAbort(p, "파티원이 모두 매칭에 들어오지 못했어요", null);
-      else if (now - p.goAt > PARTY_BUSY_MS) this.partyIdle(p);
+      else if (now - p.goAt > PARTY_BUSY_MS) this.partyAbort(p, "파티 매칭 시간이 지났어요.", null);
     }
   }
 

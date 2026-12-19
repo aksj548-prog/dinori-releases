@@ -23,9 +23,30 @@ export class ClashHallDO extends DurableObject {
       (obj) => { try { server.send(JSON.stringify(obj)); } catch (e) { /* 끊긴 소켓 */ } },
       () => { try { server.close(); } catch (e) { /* */ } },
     );
-    server.addEventListener("message", (ev) => {
+    let checking = false;
+    server.addEventListener("message", async (ev) => {
       if (typeof ev.data !== "string" || ev.data.length > 8192) return;       // 입력은 아주 작다 — 큰 것은 버림
-      try { this.hall.message(c, JSON.parse(ev.data)); } catch (e) { /* 잘못된 입력 무시 */ }
+      let m;
+      try { m = JSON.parse(ev.data); } catch { return; }
+      if (!m || checking) return;
+      if (m.lobby === 2 && ["plisten", "pcreate", "pjoin"].includes(m.t)) {
+        if (c.isParty || c.state !== "new") return;
+        checking = true;
+        try {
+          const ac = this.env.ACCOUNTS;
+          const res = await ac.get(ac.idFromName("main")).fetch(new Request("https://internal/internal/nick", {
+            method: "POST", body: JSON.stringify({ aid: m.aid, token: m.token }) }));
+          const account = await res.json();
+          if (!account.ok || !account.nick) throw new Error();
+          m.nick = account.nick;
+          delete m.token;
+          delete m.aid;
+        } catch {
+          c.send({ t: "error", msg: "계정 연동과 닉네임을 확인해 주세요." });
+          return;
+        } finally { checking = false; }
+      }
+      if (this.hall.clients.has(c)) this.hall.message(c, m);
     });
     const gone = () => this.hall.disconnect(c);
     server.addEventListener("close", gone);
