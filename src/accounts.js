@@ -104,6 +104,20 @@ export class Accounts extends DurableObject {
         const s = url.searchParams.get("s"), ss = this.sql.exec("SELECT * FROM sess WHERE s=?", s).toArray()[0];
         return this.finish("steam", url.searchParams.get("pid"), "스팀", ss, s);
       }
+      // Private lookup for online duel listings. Never infer identity from a saved nickname.
+      if (url.hostname === "internal" && url.pathname === "/internal/pvp-profiles" && req.method === "POST") {
+        const { aids } = await req.json();
+        if (!Array.isArray(aids) || aids.length > 96) return json({error:"목록 크기 오류"}, 400);
+        const profiles = [];
+        if (aids.length) {
+          const marks = aids.map(() => "?").join(",");
+          const rows = this.sql.exec("SELECT n.aid,n.nick FROM nicks n JOIN acct a ON a.aid=n.aid WHERE n.aid IN (" + marks + ")", ...aids).toArray();
+          for (const {aid, nick} of rows) {
+            if (nick && !this.deleting.has(aid) && !suspendedInfo(this, aid)) profiles.push([aid, nick]);
+          }
+        }
+        return json({profiles});
+      }
       if (url.hostname === "internal" && url.pathname === "/internal/active" && req.method === "POST") {
         const {aids} = await req.json();
         return json({aids:aids.filter(id => id && !this.deleting.has(id) && this.sql.exec("SELECT 1 FROM acct WHERE aid=?", id).toArray().length)});

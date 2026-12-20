@@ -12,7 +12,65 @@ const LIMITS = {
   chatKeep: 500,
 };
 const TYPES = ["guide", "shot", "free"];
-// 온라인 대결 — 하루 도전 10번 · 팀 5마리 · 30일 넘게 안 올린 팀은 상대 목록에서 빠짐
+// Display power matches stats.power. It never affects battle stats, score or rewards.
+// Nonzero species bonuses from stats.SP_VALUE (1.0.67).
+const pvpSpecial = {
+  sp_acrocanthosaurus: 0.31,
+  sp_allo: 0.57,
+  sp_amphicoelias: 0.01,
+  sp_anchiceratops: 0.06,
+  sp_argentinosaurus: 0.2,
+  sp_arrhinoceratops: 0.16,
+  sp_australodocus: 0.09,
+  sp_brachio: 0.13,
+  sp_carcharodontosaurus: 0.49,
+  sp_carnotaurus: 0.17,
+  sp_centrosaurus: 0.07,
+  sp_concavenator: 0.1,
+  sp_cryolophosaurus: 0.17,
+  sp_diplo: 0.2,
+  sp_ferganocephale: 0.21,
+  sp_galvesaurus: 0.2,
+  sp_giganotosaurus: 0.34,
+  sp_gorgosaurus: 0.05,
+  sp_kentrosaurus: 0.3,
+  sp_limaysaurus: 0.01,
+  sp_mapusaurus: 0.55,
+  sp_pachy: 0.01,
+  sp_para: 0.52,
+  sp_pentaceratops: 0.05,
+  sp_rebbachisaurus: 0.09,
+  sp_saichania: 0.07,
+  sp_spino: 0.48,
+  sp_styracosaurus: 0.26,
+  sp_supersaurus: 0.36,
+  sp_tendaguria: 0.26,
+  sp_tetrapodium: 0.01,
+  sp_torosaurus: 0.12,
+  sp_torvosaurus: 0.02,
+  sp_trex: 0.55,
+  sp_trike: 0.43,
+};
+function pvpSpeed(d) {
+  if (!d.ai || !d.hk) return 1;
+  const reference = 1.3 * Math.pow(d.hk, 1 / .96);
+  const estimated = Math.max(.8, Math.min(1.45, reference / d.ai));
+  // Retain exact speed when consistent with the rounded combat snapshot.
+  return Number.isFinite(d.speed) && Math.abs(estimated - d.speed) < .003 ? d.speed : estimated;
+}
+function pvpPower(team) {
+  return team.reduce((sum, d) => {
+    let n = d.hp * .5 + d.atk * 3 * pvpSpeed(d) + d.df * 2;
+    n *= 1 + .05 * (d.passives || []).reduce((acc, p) => acc + (p.q / 100 * .6 + .7), 0);
+    if (d.kind.startsWith("sp_")) {
+      n *= 1 + .03 * ((d.slv || 1) - 1);
+      n *= 1 + (pvpSpecial[d.kind] || 0);
+    }
+    return sum + Math.floor(n + 1e-8);
+  }, 0);
+}
+
+// 온라인 대결 — 하루 도전 20번 · 팀 5마리 · 30일 넘게 안 올린 팀은 상대 목록에서 빠짐
 const PVP = { daily: 20, teamMax: 5, statMax: 50_000_000, staleDays: 30, sameOpp: 3, joinGap: 20, teamGap: 5, resultGap: 3 };
 
 // ── 발굴 기지(시·도) · 판게아 컵 (예전 이름: 천하통일 리그) ──
@@ -555,6 +613,19 @@ export class Community extends DurableObject {
   }
   // ── 온라인 대결 (비동기 랭킹전) ──
   // 게임이 방어 팀(최종 능력치)을 올려 두고, 다른 사람 팀을 받아 자기 컴퓨터에서 자동 전투 → 결과만 보냄
+  async pvpProfiles(ids) {
+    const aids = [...new Set(ids.filter(Boolean))], profiles = new Map();
+    for (let i = 0; i < aids.length; i += 96) {
+      const service = this.env.ACCOUNTS;
+      const res = await service.get(service.idFromName("main")).fetch(new Request("https://internal/internal/pvp-profiles", {
+        method: "POST", body: JSON.stringify({aids: aids.slice(i, i + 96)})
+      }));
+      if (!res.ok) throw new Error("대결 참가 정보를 확인하지 못했어요");
+      for (const [id, nick] of (await res.json()).profiles) profiles.set(id, nick);
+    }
+    return profiles;
+  }
+
   async pvp(req, ip, p, m, url) {
     if (this.banned(ip)) return json({ error: "이용이 제한됐어요" }, 403);
     this.pvpMigrate();
@@ -572,7 +643,7 @@ export class Community extends DurableObject {
       return r && r.keyhash === hash ? r : null;
     };
     const pub = (r) => ({ uid: r.uid, nick: r.nick, rating: r.rating, wins: (r.wins | 0) + (r.dwins | 0), losses: (r.losses | 0) + (r.dlosses | 0),   // 전적 = 공격 + 방어
-      awins: r.wins | 0, alosses: r.losses | 0, power: r.power, region: r.region || null });
+      awins: r.wins | 0, alosses: r.losses | 0, power: r.team ? pvpPower(JSON.parse(r.team)) : 0, region: r.region || null });
     if (p === "join" && m === "POST") {               // 온라인 대결 참가 — 연동된 계정마다 기록 하나 (끄고 다시 켜도 같은 기록)
       const key = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
       const hash = await sha256(key);
@@ -601,37 +672,54 @@ export class Community extends DurableObject {
     if (p === "rank" && m === "GET") {
       const reg = REGIONS.includes(url.searchParams.get("region")) ? url.searchParams.get("region") : null;
       const W = reg ? " AND region=?" : "", A = reg ? [reg] : [];
-      const top = this.sql.exec(`SELECT * FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL${W} ORDER BY rating DESC, wins DESC LIMIT 50`, ...A).toArray().map(pub);
-      const total = this.sql.exec(`SELECT COUNT(*) n FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL${W}`, ...A).one().n;
       const r = await me();
-      const mine = r ? { ...pub(r), rank: this.sql.exec(`SELECT COUNT(*) n FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL AND rating>?${W}`, r.rating, ...A).one().n + 1 } : null;
+      const query = "SELECT uid,aid FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL" + W;
+      const names = await this.pvpProfiles(this.sql.exec(query, ...A).toArray().map(o => o.aid));
+      // Re-read after the account lookup so a concurrent opt-out or deletion is respected.
+      const rows = this.sql.exec(query + " ORDER BY rating DESC, wins DESC, uid", ...A).toArray().filter(o => names.has(o.aid));
+      const total = rows.length;
+      const summary = o => pub({...this.sql.exec("SELECT * FROM pvp_players WHERE uid=?", o.uid).one(), nick:names.get(o.aid)});
+      const top = rows.slice(0, 50).map(summary);
+      const index = r ? rows.findIndex(o => o.uid === r.uid) : -1;
+      const mine = index < 0 ? null : {...(top[index] || summary(rows[index])), rank:index+1};
       return json({ top, total, me: mine, region: reg });
     }
     if (p === "sel" && m === "GET") {                  // 이번 달 지역 선발전 순위
       const reg = REGIONS.includes(url.searchParams.get("region")) ? url.searchParams.get("region") : null;
       if (!reg) return json({ error: "소속 발굴 기지를 골라 주세요" }, 400);
-      const list = this.sql.exec("SELECT uid, nick, pts, wins, losses FROM pvp_sel WHERE month=? AND region=? ORDER BY pts DESC, wins DESC LIMIT 30", K.month, reg).toArray();
+      const candidates = () => this.sql.exec("SELECT s.uid,p.aid,s.pts,s.wins,s.losses FROM pvp_sel s JOIN pvp_players p ON s.uid=p.uid WHERE s.month=? AND s.region=? AND p.hidden=0 AND p.team IS NOT NULL ORDER BY s.pts DESC,s.wins DESC,s.losses ASC,s.uid", K.month, reg).toArray();
+      const names = await this.pvpProfiles(candidates().map(o => o.aid));
+      const list = candidates().filter(o => names.has(o.aid)).slice(0,30).map(({aid,...o}) => ({...o,nick:names.get(aid)}));
       return json({ month: K.month, region: reg, list, sel: K.sel, sel_from: K.selFrom, last_day: K.days });
     }
     if (p === "regions" && m === "GET") {            // 이번 달 지역 대항 (승수 합계 · 인원)
       const wins = Object.fromEntries(this.sql.exec("SELECT region, wins FROM pvp_region WHERE month=?", K.month).toArray().map(x => [x.region, x.wins]));
-      const cnt = Object.fromEntries(this.sql.exec("SELECT region, COUNT(*) n FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL AND region IS NOT NULL GROUP BY region").toArray().map(x => [x.region, x.n]));
+      const entrants = () => this.sql.exec("SELECT aid,region FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL AND region IS NOT NULL").toArray();
+      const names = await this.pvpProfiles(entrants().map(o => o.aid));
+      const cnt = {};
+      for (const o of entrants()) if (names.has(o.aid)) cnt[o.region] = (cnt[o.region] || 0) + 1;
       const list = REGIONS.map(g => ({ region: g, wins: wins[g] || 0, players: cnt[g] || 0 })).sort((a, b) => b.wins - a.wins);
       const lg = this.sql.exec("SELECT champion FROM pvp_league WHERE month=?", K.prev).toArray()[0];
       return json({ month: K.month, list, champion: lg ? lg.champion : null, sel: K.sel, sel_from: K.selFrom, last_day: K.days });
     }
-    const r = await me();
+    let r = await me();
+    if (r && r.hidden) r = null;
     if (!r) return json({ error: "온라인 대결 등록 정보가 맞지 않아요 — 다시 등록해 주세요", relogin: true }, 401);
     const left = () => P.daily - (r.day === today ? r.attacks : 0);
     if (!r.aid && ["opponents", "result", "region", "claim"].includes(p))        // 연동 전 기록: 방어 팀을 다시 올리면(계정 정보와 함께) 계정에 묶여요
       return json({ error: "온라인 대결 기록은 연동된 계정에 묶여요 — 계정 연동 · 닉네임을 정한 뒤 «지금 출전 팀으로 다시 올리기»를 눌러 주세요", need_acct: true }, 403);
     if (p === "me" && m === "GET") {
-      const log = this.sql.exec(`SELECT l.win, l.ddef, l.created, p.nick, p.rating FROM pvp_log l JOIN pvp_players p ON p.uid=l.atk
+      const log = this.sql.exec(`SELECT l.win, l.ddef, l.created, p.aid, p.rating FROM pvp_log l JOIN pvp_players p ON p.uid=l.atk
         WHERE l.def=? ORDER BY l.id DESC LIMIT 10`, r.uid).toArray();
+      const names = await this.pvpProfiles([r.aid, ...log.map(o => o.aid)]);
+      r = this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0", r.uid).toArray()[0];
+      if (!r || (r.aid && !names.has(r.aid))) return json({error:"온라인 대결에 다시 등록해 주세요", relogin:true}, 401);
+      r.nick = names.get(r.aid) || r.nick;
+      const defense = log.filter(o => names.has(o.aid)).map(({aid,...o}) => ({...o,nick:names.get(aid)}));
       const sel = this.sql.exec("SELECT pts, wins, losses FROM pvp_sel WHERE month=? AND uid=?", K.month, r.uid).toArray()[0] || null;
       let srank = null;
       if (sel && r.region) srank = this.sql.exec("SELECT COUNT(*) n FROM pvp_sel WHERE month=? AND region=? AND pts>?", K.month, r.region, sel.pts).one().n + 1;
-      return json({ ...pub(r), dwins: r.dwins, dlosses: r.dlosses, left: left(), has_team: !!r.team, defense: log,
+      return json({ ...pub(r), dwins: r.dwins, dlosses: r.dlosses, left: left(), has_team: !!r.team, defense,
         region_month: r.region_month, can_move: r.region_month !== K.month, sel_wait: r.region_month === K.month, month: K.month, sel_on: K.sel, sel_from: K.selFrom, last_day: K.days,
         sel, sel_rank: srank });
     }
@@ -686,6 +774,7 @@ export class Community extends DurableObject {
         // v1.0.54 공격 속도 · 상성 (예전 게임이 올린 팀엔 없음 → 1.3초 · 보정 1 · 상성 없음)
         ...(Number.isFinite(+d.ai) && +d.ai > 0 ? { ai: Math.max(0.6, Math.min(2.5, +d.ai)) } : {}),
         ...(Number.isFinite(+d.hk) && +d.hk > 0 ? { hk: Math.max(0.5, Math.min(1.6, +d.hk)) } : {}),
+        ...(Number.isFinite(d.speed) ? {speed:d.speed} : {}),
         ...(CLADES.includes(d.clade) ? { clade: d.clade } : {}),
         ...(Array.isArray(d.passives) ? { passives: d.passives.slice(0, 2).filter(p => p && /^[a-z_]{2,20}$/.test(p.id)).map(p => ({ id: p.id, q: Math.max(0, Math.min(100, p.q | 0)) })) } : {}),
       })).filter(d => /^[a-z0-9_]+$/.test(d.kind));
@@ -694,15 +783,19 @@ export class Community extends DurableObject {
         if (hk * 1.3 / ai > 1.45) d.hk = 1.45 * ai / 1.3;
       }
       if (!team.length) return json({ error: "올릴 공룡이 없어요" }, 400);
-      const power = team.reduce((a, d) => a + Math.floor(d.hp * 0.5 + d.atk * 3 + d.df * 2), 0);
+      const power = pvpPower(team);
       const ac = await this.acctInfo(body);
-      if (!this.sql.exec("SELECT 1 FROM pvp_players WHERE uid=?", r.uid).toArray().length)
-        return json({error:"대결 기록을 찾을 수 없어요", relogin:true}, 401);
-      if (ac.ok && !r.aid && !this.sql.exec("SELECT 1 FROM pvp_players WHERE aid=?", ac.aid).toArray().length) {
-        this.sql.exec("UPDATE pvp_players SET aid=? WHERE uid=?", ac.aid, r.uid);      // 예전(연동 전) 기록을 계정에 묶음
-        r.aid = ac.aid;
+      if (!ac.ok || !ac.nick) return json({error:"계정과 닉네임을 확인한 뒤 다시 올려 주세요", need_acct:true}, 403);
+      const current = this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0",r.uid).toArray()[0];
+      if (!current || current.keyhash !== r.keyhash || (current.aid && current.aid !== ac.aid))
+        return json({error:"온라인 대결에 다시 등록해 주세요", relogin:true}, 401);
+      r = current;
+      if (!r.aid) {
+        if (this.sql.exec("SELECT 1 FROM pvp_players WHERE aid=?",ac.aid).toArray().length)
+          return json({error:"기존 온라인 대결 기록으로 다시 등록해 주세요",relogin:true},409);
+        this.sql.exec("UPDATE pvp_players SET aid=? WHERE uid=?", ac.aid, r.uid);
       }
-      const nick = (ac.ok && ac.aid === r.aid && ac.nick) || anonNick(r.uid);
+      const nick = ac.nick;
       this.sql.exec("UPDATE pvp_players SET team=?, power=?, nick=?, ip=?, updated=? WHERE uid=?",
         JSON.stringify(team), power, nick, ip, Date.now(), r.uid);
       if (r.region) {
@@ -715,19 +808,34 @@ export class Community extends DurableObject {
       const live = Date.now() - P.staleDays * 86400e3;
       const selMode = K.sel && !!r.region;                // 선발전 기간: 같은 지역 사람끼리만
       const RW = selMode ? " AND region=?" : "", RA = selMode ? [r.region] : [];
-      const pick = (lo, hi) => this.sql.exec(`SELECT * FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL AND uid<>? AND updated>?
-        AND rating BETWEEN ? AND ?${RW} ORDER BY RANDOM() LIMIT 3`, r.uid, live, lo, hi, ...RA).toArray();
-      let rows = pick(r.rating - 150, r.rating + 150);
-      if (rows.length < 3) rows = pick(r.rating - 500, r.rating + 500);
-      if (rows.length < 3) rows = pick(-1e9, 1e9);
+      const candidates = this.sql.exec("SELECT uid,aid FROM pvp_players WHERE hidden=0 AND aid IS NOT NULL AND team IS NOT NULL AND uid<>? AND updated>?" + RW +
+        " ORDER BY CASE WHEN ABS(rating-?)<=150 THEN 0 WHEN ABS(rating-?)<=500 THEN 1 ELSE 2 END, RANDOM()", r.uid, live, ...RA, r.rating, r.rating).toArray();
+      const rows = [];
+      for (let i=0; i<candidates.length && rows.length<3; i+=24) {
+        const batch = candidates.slice(i,i+24);
+        const names = await this.pvpProfiles(batch.map(o => o.aid));
+        for (const item of batch) {
+          if (!names.has(item.aid)) continue;
+          const o = this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0 AND team IS NOT NULL" + RW,item.uid,...RA).toArray()[0];
+          if (o) rows.push({...o,nick:names.get(o.aid)});
+          if (rows.length === 3) break;
+        }
+      }
       rows.sort((a, b) => a.rating - b.rating);
       return json({ left: left(), sel: selMode, list: rows.map(o => ({ ...pub(o), team: JSON.parse(o.team), gain: elo(r.rating, o.rating, true), loss: elo(r.rating, o.rating, false) })) });
     }
     if (p === "result" && m === "POST") {
       if (left() <= 0) return json({ error: "오늘 도전 횟수를 다 썼어요 (내일 다시)" }, 429);
       let w; if ((w = this.tooFast(r.uid, "pvpres", P.resultGap))) return json({ error: `${w}초 뒤에 다시 해 주세요` }, 429);
-      const o = this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0", String(body.opp || "")).toArray()[0];
-      if (!o || o.uid === r.uid) return json({ error: "없는 상대예요" }, 404);
+      const target = String(body.opp || "");
+      const opponent = () => this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0 AND aid IS NOT NULL AND team IS NOT NULL",target).toArray()[0];
+      const names = await this.pvpProfiles([r.aid, opponent()?.aid]);
+      const current = this.sql.exec("SELECT * FROM pvp_players WHERE uid=? AND hidden=0",r.uid).toArray()[0];
+      if (!current || current.keyhash !== r.keyhash || !names.has(current.aid)) return json({error:"다시 등록해 주세요",relogin:true},401);
+      r = current;
+      if (left() <= 0) return json({error:"오늘 도전 횟수를 다 썼어요"},429);
+      const o = opponent();
+      if (!o || !names.has(o.aid) || o.uid === r.uid) return json({ error: "없는 상대예요" }, 404);
       const same = this.sql.exec("SELECT COUNT(*) n FROM pvp_log WHERE atk=? AND def=? AND created>?", r.uid, o.uid, Date.now() - 86400e3).one().n;
       if (same >= P.sameOpp) return json({ error: "같은 상대에게는 하루 3번까지 도전해요" }, 429);
       const win = !!body.win;
