@@ -30,7 +30,7 @@ const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const str = (v, n) => String(v ?? "").slice(0, n);
 
-// 로딩 화면 전용. 클라이언트가 보낸 표시값으로 팀을 나누거나 승점을 바꾸지 않는다.
+// 일반전은 카드 표시용, 랭크전은 대기열의 티어 범위 판정에도 사용한다.
 function cardRank(rank) {
   const tier = rank?.tier, division = rank?.division;
   if (!Number.isInteger(tier) || !Number.isInteger(division)) return null;
@@ -75,6 +75,34 @@ export function splitUnits(units, cap) {
   return units.map((_, i) => (best >> i) & 1);
 }
 
+// 배치 중에는 초기 점수와 가까운 새끼 티어로 취급한다.
+const tierOf = c => c.rank.tier === -1 ? 1 : c.rank.tier;
+
+// 인접한 두 티어 안에서 파티를 쪼개지 않고 양 팀을 채울 수 있는 조합을 찾는다.
+export function rankedUnits(units, size) {
+  let best = null;
+  for (let lo = 0; lo < 7; lo++) {
+    const states = new Map([[0, []]]);
+    const stride = size + 1, full = size * stride + size;
+    for (const unit of units) {
+      if (!unit.every(c => tierOf(c) >= lo && tierOf(c) <= lo + 1)) continue;
+      for (const [pos, chosen] of [...states]) {
+        const a = Math.floor(pos / stride), b = pos % stride;
+        for (const next of [a + unit.length <= size ? pos + unit.length * stride : -1,
+                            b + unit.length <= size ? pos + unit.length : -1]) {
+          if (next >= 0 && !states.has(next)) states.set(next, [...chosen, unit]);
+        }
+      }
+      if (states.has(full)) {
+        const picked = states.get(full);
+        if (!best || picked[0][0].joinedAt < best[0][0].joinedAt) best = picked;
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 export class ClashHall {
   constructor({ now = () => Date.now(), random = Math.random } = {}) {
     this.now = now;
@@ -106,6 +134,7 @@ export class ClashHall {
     if (!room) return;
     c.room = null;
     c.gone = true;
+    if (room.ranked && room.phase !== "game") return this.abortRanked(room);
     if (room.phase === "game" || room.phase === "loading") {
       room.cmds.push([c.team, c.slot, ["left"]]);
     }
@@ -143,11 +172,14 @@ export class ClashHall {
     if (m.proto !== PROTO) return this.fail(c, "게임 버전이 서버와 맞지 않아요. 업데이트해 주세요.");
     if (!SIZES.includes(size) || !MODES.includes(mode)) return this.fail(c, "지원하지 않는 방식이에요.");
     if (this.rooms.size >= MAX_ROOMS) return this.fail(c, "서버가 가득 찼어요. 잠시 뒤 다시 해 주세요.");
+    const ranked = m.ranked === true;
+    const rank = cardRank(m.rank);
+    if (ranked && !rank) return this.fail(c, "랭크 정보를 확인해 주세요.");
     let party = null;
     if (m.party) {                                              // 파티로 들어옴 — 파티장이 시작한 파티여야 하고 방식이 같아야 함
       party = this.parties.get(str(m.party, 8).toUpperCase());
       if (!party || !party.busy || !party.go || party.go.game !== "clash") return this.fail(c, "파티 정보가 맞지 않아요. 파티장이 다시 시작해 주세요.");
-      if (size < 2 || size !== party.go.size || mode !== party.go.mode) return this.fail(c, "파티가 정한 방식과 달라요.");
+      if (size < 2 || size !== party.go.size || mode !== party.go.mode || !!party.go.ranked !== ranked) return this.fail(c, "파티가 정한 방식과 달라요.");
       if (party.modern) {
         const member = party.members.find(x => x.pass && x.pass === m.pass);
         if (!member || party.v !== m.v || party.go.map !== m.map) return this.fail(c, "파티 참가 정보를 다시 확인해 주세요.");
@@ -159,7 +191,7 @@ export class ClashHall {
     c.nick = str(m.nick, 16) || "공룡";
     c.aid = m.aid ?? null;
     c.size = size; c.mode = mode;
-    c.rank = cardRank(m.rank);
+    c.rank = rank; c.ranked = ranked;
     c.map = str(m.map, 24);
     c.version = str(m.v, 24);
     c.kind = str(m.kind, 32);
@@ -169,7 +201,12 @@ export class ClashHall {
     c.state = "queue";
     c.joinedAt = this.now();
     if (party) { c.group = party; party.queued.add(c); }
-    const key = `${PROTO}|${c.version}|${size}|${mode}|${c.tt}`;
+    if (party && ranked) {
+      const tiers = [...party.queued].map(tierOf);
+      if (Math.max(...tiers) - Math.min(...tiers) > 1)
+        return this.partyAbort(party, "랭크 파티는 티어 차이가 1단계 이내여야 해요.", null);
+    }
+    const key = `${PROTO}|${c.version}|${size}|${mode}|${c.tt}|${ranked ? "ranked" : "normal"}`;
     c.groupKey = key;
     if (!this.queues.has(key)) this.queues.set(key, []);
     this.queues.get(key).push(c);
@@ -194,7 +231,8 @@ export class ClashHall {
   }
 
   sendQueue(c, list) {
-    c.send({ t: "queue", n: list.length, need: c.size * 2, wait: Math.floor((this.now() - c.joinedAt) / 1000), max: Math.floor(MAX_WAIT[c.size] / 1000) });
+    const n = c.ranked ? list.filter(p => Math.abs(tierOf(p) - tierOf(c)) <= 1).length : list.length;
+    c.send({ t: "queue", ranked: c.ranked, n, need: c.size * 2, wait: Math.floor((this.now() - c.joinedAt) / 1000), max: c.ranked ? 0 : Math.floor(MAX_WAIT[c.size] / 1000) });
   }
 
   fail(c, msg) { c.send({ t: "error", msg }); }
@@ -224,6 +262,16 @@ export class ClashHall {
     for (const [key, list] of [...this.queues]) {
       if (!list.length) { this.queues.delete(key); continue; }
       const size = list[0].size, need = size * 2;
+      if (list[0].ranked) {
+        while (list.length >= need) {
+          const chosen = rankedUnits(this.unitsOf(list), size);
+          if (!chosen) break;
+          this.takeOut(list, chosen);
+          this.makeRoom(chosen.flat(), chosen);
+        }
+        if (!list.length) this.queues.delete(key);
+        continue;
+      }
       for (;;) {                                               // 꽉 차면 바로
         const chosen = packUnits(this.unitsOf(list), size, need);
         if (chosen.reduce((a, u) => a + u.length, 0) !== need) break;
@@ -245,7 +293,7 @@ export class ClashHall {
     const first = humans[0];
     const id = Math.floor(this.random() * 2 ** 40).toString(36);
     const room = {
-      id, size: first.size, mode: first.mode, map: first.map, phase: "draft", players: [], cmds: [], turn: 0,
+      id, ranked: first.ranked, size: first.size, mode: first.mode, map: first.map, phase: "draft", players: [], cmds: [], turn: 0,
       seed: Math.floor(this.random() * 2 ** 31), draftEnd: this.now() + DRAFT_MS, readyEnd: 0, nextTurn: 0, hashes: new Map(),
       desynced: false, tt: first.tt || 6, turnMs: (first.tt || 6) * STEP_MS,
     };
@@ -263,7 +311,7 @@ export class ClashHall {
     this.rooms.set(id, room);
     const players = room.players.map((p) => ({ team: p.team, slot: p.slot, nick: p.nick }));
     for (const p of room.players) {
-      p.send({ t: "matched", room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000, tt: room.tt });
+      p.send({ t: "matched", ranked: room.ranked, room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000, tt: room.tt });
     }
     this.sendPicks(room);
   }
@@ -290,12 +338,22 @@ export class ClashHall {
     if (room.players.every((x) => x.gone || x.lock)) this.startRoom(room);
   }
 
+  abortRanked(room) {
+    this.rooms.delete(room.id);
+    room.phase = "cancelled";
+    for (const p of room.players) {
+      p.room = null;
+      p.state = "new";
+      if (!p.gone) this.fail(p, "참가자가 준비를 마치지 못해 랭크 매칭이 취소됐어요.");
+    }
+  }
+
   startRoom(room) {
     if (room.phase !== "draft") return;
     room.phase = "loading";
     room.readyEnd = this.now() + READY_MS;
     const players = room.players.filter((p) => !p.gone).map((p) => ({ team: p.team, slot: p.slot, nick: p.nick, rank: p.rank, kind: p.pickKind, instincts: p.instincts, runes: p.runes }));
-    for (const p of room.players) if (!p.gone) p.send({ t: "start", size: room.size, mode: room.mode, map: room.map, seed: room.seed, players, tt: room.tt });
+    for (const p of room.players) if (!p.gone) p.send({ t: "start", ranked: room.ranked, size: room.size, mode: room.mode, map: room.map, seed: room.seed, players, tt: room.tt });
   }
 
   ready(c) {
@@ -419,7 +477,7 @@ export class ClashHall {
     const size = Number(m.size), mode = str(m.mode, 16);
     if (m.game !== "clash" || ![3, 5].includes(size) || size < n || !MODES.includes(mode)) return null;
     const map = mode === "aos" ? (size === 3 ? "canyon" : "rift") : (size === 3 ? "volcano" : "plain");
-    return { game: "clash", size, mode, map };
+    return { game: "clash", size, mode, map, ...(m.ranked === true ? {ranked: true} : {}) };
   }
 
   updateParty(c, m) {
@@ -437,7 +495,7 @@ export class ClashHall {
       } else {
         const cfg = this.config(m, p.members.length);
         if (!cfg) return this.fail(c, "파티 인원과 경기 방식을 확인해 주세요.");
-        if (cfg.size === p.config.size && cfg.mode === p.config.mode) return;
+        if (cfg.size === p.config.size && cfg.mode === p.config.mode && !!cfg.ranked === !!p.config.ranked) return;
         p.config = cfg;
       }
       this.resetParty(p);
@@ -542,12 +600,12 @@ export class ClashHall {
       const size = Number(m.size), mode = str(m.mode, 16);
       if (![3, 5].includes(size) || !MODES.includes(mode)) return this.fail(c, "파티는 3:3 · 5:5 에서만 쓸 수 있어요.");
       if (n > size) return this.fail(c, `파티 인원(${n}명)이 ${size}:${size} 보다 많아요.`);
-      go = { game, size, mode, map: str(m.map, 24) };
+      go = { game, size, mode, map: str(m.map, 24), ...(m.ranked === true ? {ranked:true} : {}) };
     } else if (game === "brawl") {
       go = { game, size: 5, mode: "brawl", map: "" };
     } else return this.fail(c, "지원하지 않는 방식이에요.");
     if (p.modern) {
-      if (p.rev !== m.rev || p.config.size !== go.size || p.config.mode !== go.mode || p.config.map !== go.map)
+      if (p.rev !== m.rev || p.config.size !== go.size || p.config.mode !== go.mode || p.config.map !== go.map || !!p.config.ranked !== !!go.ranked)
         return this.fail(c, "경기 방식이 바뀌었어요. 파티에서 다시 확인해 주세요.");
       if (p.members.some(x => x !== c && !x.prepared)) return this.fail(c, "모든 파티원이 준비해야 시작할 수 있어요.");
       for (const x of p.invites) this.clearInvite(x, "매칭을 시작한 파티예요.");
@@ -613,7 +671,7 @@ export class ClashHall {
     }
     for (const room of [...this.rooms.values()]) {
       if (room.phase === "draft" && now >= room.draftEnd) this.startRoom(room);
-      else if (room.phase === "loading" && now >= room.readyEnd) this.go(room);
+      else if (room.phase === "loading" && now >= room.readyEnd) room.ranked ? this.abortRanked(room) : this.go(room);
       else if (room.phase === "game") {
         let sent = 0;
         if (now - room.nextTurn > 1000) room.nextTurn = now;       // 서버가 오래 멈췄다 돌아오면 한꺼번에 몰아 보내지 않음
