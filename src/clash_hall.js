@@ -18,6 +18,7 @@ const TT_OK = new Set([4, 6]);
 export const DRAFT_MS = 30000;
 export const READY_MS = 15000;
 const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
+const RANKED_MAX_WAIT = 300000;                                // 랭크는 AI 로 채우지 않으니 상대가 없으면 5분 뒤 접고 알려 줌
 const MODES = ["deathmatch", "killrace", "aos"];
 const SIZES = [1, 3, 5];
 const OPS = new Set(["kd", "ku", "aim", "click", "cancel", "clr", "buy", "sell", "up"]);
@@ -268,6 +269,12 @@ export class ClashHall {
           if (!chosen) break;
           this.takeOut(list, chosen);
           this.makeRoom(chosen.flat(), chosen);
+        }
+        for (const c of [...list]) {                           // 비슷한 티어 상대가 5분 넘게 없으면 접음 (파티는 통째로)
+          if (!list.includes(c) || now - c.joinedAt < RANKED_MAX_WAIT) continue;
+          const msg = "비슷한 티어의 상대를 찾지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+          if (c.group) this.partyAbort(c.group, msg, null);
+          else { this.leaveQueue(c); c.state = "new"; this.fail(c, msg); }
         }
         if (!list.length) this.queues.delete(key);
         continue;
@@ -612,7 +619,7 @@ export class ClashHall {
     }
     p.busy = true; p.go = go; p.goAt = this.now(); p.goId++; p.queued = new Set();
     for (const x of p.members) {
-      x.pass = p.modern && game === "clash" ? crypto.randomUUID() : null;
+      x.pass = p.modern ? crypto.randomUUID() : null;
       x.send({ t: "pgo", id: p.goId, n, ...go, pass: x.pass });
     }
     this.partyCast(p);
@@ -655,9 +662,14 @@ export class ClashHall {
   }
 
   // 대난투극 로비가 «이 코드 파티가 지금 시작했나 · 몇 명인가» 를 물어봄
-  partyInfo(code) {
+  partyInfo(code, pass) {
     const p = this.parties.get(str(code, 8).toUpperCase());
     if (!p) return { ok: false };
+    if (p.modern && p.go && p.go.game === "brawl") {             // 대난투극 로비도 대격돌처럼 파티원에게만 준 일회용 통행권이 있어야 들어옴
+      const member = pass ? p.members.find((x) => x.pass && x.pass === pass) : null;
+      if (!member) return { ok: false };
+      member.pass = null;
+    }
     return { ok: true, code: p.code, n: p.members.length, busy: p.busy, game: p.go ? p.go.game : null, id: p.goId };
   }
 

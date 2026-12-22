@@ -261,7 +261,7 @@ async function suspend(A, S, b, ip) {
   audit(A, S, "suspend", aid, { days, reason }, ip);
   return json({ ok: true, until });
 }
-// 계정 삭제: 지갑 · 저장 · 닉네임 · 연동 · 제재 · 받은 우편을 지움. 입출금 기록(wlog)은 환불 · 분쟁 확인용으로 남겨 둠
+// 계정 삭제: 지갑 · 저장 · 닉네임 · 연동 · 제재 · 받은 우편 · 입출금 기록(wlog)을 모두 지움 (무료 소환 · 환불 중복 방지는 accounts.js 의 once_codes 로 이어 감)
 //  · 제재 중인 계정이거나 «재가입 차단»을 켜면, 같은 스팀 · 구글 · 네이버 로그인으로 새 계정을 못 만들어요 (삭제로 제재를 피하는 길 막기)
 async function deleteAccount(A, S, b, ip) {
   const aid = clean(b.aid, 64), reason = clean(b.reason, 80);

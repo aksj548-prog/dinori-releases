@@ -13,7 +13,7 @@ export class ClashHallDO extends DurableObject {
     const path = new URL(request.url).pathname;
     if (path === "/internal/party/check" && request.method === "POST") {       // 대난투극 로비가 파티 정보를 물어봄 (밖에서는 닿지 않는 경로)
       const body = await request.json().catch(() => ({}));
-      return Response.json(this.hall.partyInfo(body.code));
+      return Response.json(this.hall.partyInfo(body.code, body.pass));
     }
     if (request.headers.get("Upgrade") !== "websocket") return new Response("websocket 으로 접속하세요", { status: 426 });
     const pair = new WebSocketPair();

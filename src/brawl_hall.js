@@ -128,7 +128,7 @@ export class BrawlHall extends DurableObject {
         const power = units.reduce((a, u) => a + u.rating, 0);
         let party = null, pn = 0;
         if (m.party && !m.test) {                                    // 12/18 파티: 파티장이 대난투극으로 시작한 파티여야 함 (파티 인원은 서버가 확인)
-          const info = await this.partyInfo(m.party);
+          const info = await this.partyInfo(m.party, m.pass);
           if (!info.ok || !info.busy || info.game !== "brawl") { send(ws, { t: "error", msg: "파티 정보가 맞지 않아요. 파티장이 다시 시작해 주세요." }); ws.close(1000); return; }
           party = info.code; pn = info.n;
         }
@@ -179,10 +179,10 @@ export class BrawlHall extends DurableObject {
     return pick;
   }
 
-  async partyInfo(code) {
+  async partyInfo(code, pass) {
     try {
       const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("main")).fetch(new Request("https://internal/internal/party/check", {
-        method: "POST", body: JSON.stringify({ code }) }));
+        method: "POST", body: JSON.stringify({ code, pass: typeof pass === "string" ? pass.slice(0, 64) : "" }) }));
       return await res.json();
     } catch (e) { return { ok: false }; }
   }
