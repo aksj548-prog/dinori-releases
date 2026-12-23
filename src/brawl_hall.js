@@ -181,7 +181,7 @@ export class BrawlHall extends DurableObject {
 
   async partyInfo(code, pass) {
     try {
-      const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("main")).fetch(new Request("https://internal/internal/party/check", {
+      const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(new Request("https://internal/internal/party/check", {
         method: "POST", body: JSON.stringify({ code, pass: typeof pass === "string" ? pass.slice(0, 64) : "" }) }));
       return await res.json();
     } catch (e) { return { ok: false }; }

@@ -173,7 +173,7 @@ export default {
     if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/"))     // 계정 연동 · 클라우드 저장
       return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
     if (url.pathname.startsWith("/api/clash/"))                          // 대격돌 실유저 매칭 (로비·방 하나로 — 락스텝 중계)
-      return env.CLASH_HALL.get(env.CLASH_HALL.idFromName("main")).fetch(req);
+      return env.CLASH_HALL.get(env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(req);   // 한국 가까이 — 옛 "main" 방은 미국 쪽이라 입력이 0.2초씩 늦었음
     if (url.pathname.startsWith("/api/brawl/")) {                        // 대난투극 온라인 (로비 하나 · 판마다 방 하나)
       const m = url.pathname.match(/^\/api\/brawl\/room\/([0-9a-f]{24})$/);
       const name = m ? "room:" + m[1] : "lobby";
