@@ -3,8 +3,9 @@
 // · 게임: 세션 번호를 만들어 브라우저로 /api/auth/start 를 열고 → /api/auth/poll 로 결과(계정 번호·토큰)를 받아감
 // · 저장: /api/acct/save (게임이 zlib+base64 로 압축한 세이브) — 계정마다 최신 1개 + 직전 1개
 import { DurableObject } from "cloudflare:workers";
-import { opsInit, opsFetch, suspendedInfo, isBlocked, COIN_CAP } from "./ops.js";
+import { opsInit, opsFetch, suspendedInfo, isBlocked, COIN_CAP, audit } from "./ops.js";
 import { mailInit, mailOps, mailUserExtra, mailAcct } from "./mail.js";   // 운영자 도구 (로그인 · 권한 · 감사 · 유저 조회 · 지급 · 제재)
+import { tradeInit, tradeAcct, tradeOps, tradeErase } from "./trade.js";   // 교역소 (경매)
 
 const json = (d, s = 200) => new Response(JSON.stringify(d), {
   status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
@@ -89,6 +90,7 @@ export class Accounts extends DurableObject {
     this.last = new Map();
     opsInit(this);
     mailInit(this);
+    tradeInit(this);
   }
 
   async fetch(req) {
@@ -187,6 +189,7 @@ export class Accounts extends DurableObject {
         return this.me(a);
       }
       if (p === "/acct/mail" || p === "/acct/mail/claim" || p === "/acct/mail/ack") return mailAcct(this, a.aid, p, body, COINS);   // 운영자가 보낸 우편함
+      if (p.startsWith("/acct/trade/")) return tradeAcct(this, a.aid, p, req.method, body, url.searchParams, { suspended: id => !!suspendedInfo(this, id) });   // 교역소 (src/trade.js)
       if (p === "/acct/wallet" && req.method === "GET") return json(this.wallet(a.aid));
       if (p === "/acct/wallet/migrate" && req.method === "POST") return this.migrate(a.aid, body);
       if (p === "/acct/wallet/spend" && req.method === "POST") return this.spend(a.aid, body);
@@ -244,6 +247,7 @@ export class Accounts extends DurableObject {
         for (const code of codes) sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", code);
         sql.exec("DELETE FROM sess WHERE link_aid=? OR json_extract(result,'$.aid')=?", aid, aid);
         sql.exec("DELETE FROM mail_claim WHERE mid IN (SELECT id FROM mail WHERE aid=?)", aid);
+        tradeErase(this, aid);          // 진행 중 경매 닫기 · 입찰금 환불 · 장부 정리 (지갑을 지우기 전에)
         for (const t of ["mail_claim", "mail", "suspend", "saves", "wallet", "wlog", "nicks", "ident", "acct"])
           sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
         sql.exec("UPDATE ops_audit SET target='', detail='{}' WHERE target=? OR instr(detail,?)>0", aid, aid);
@@ -385,7 +389,7 @@ export class Accounts extends DurableObject {
     return {
       COINS, COIN_KO, nickBad,
       userExtra: mailUserExtra,
-      extra: (A, S, p, req, body, q, need, deny, ip) => mailOps(A, S, p, req, body, q, need, deny, ip, { COINS, COIN_KO }, COIN_CAP),      community: async (method, path, body) => {                      // 커뮤니티 서버(글 · 댓글 · 채팅 · 차단) — 이 호출만 x-ops-internal 을 달 수 있음 (밖에서 오는 요청은 worker.js 가 이 머리글을 지움)
+      extra: async (A, S, p, req, body, q, need, deny, ip) => tradeOps(A, S, p, req, body, q, need, deny, ip, { json, audit }) || mailOps(A, S, p, req, body, q, need, deny, ip, { COINS, COIN_KO }, COIN_CAP),      community: async (method, path, body) => {                      // 커뮤니티 서버(글 · 댓글 · 채팅 · 차단) — 이 호출만 x-ops-internal 을 달 수 있음 (밖에서 오는 요청은 worker.js 가 이 머리글을 지움)
         const stub = this.env.COMMUNITY.get(this.env.COMMUNITY.idFromName("main"));
         return await stub.fetch(new Request("https://internal/api" + path, { method, headers: { "x-ops-internal": "1", "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }));
       },
