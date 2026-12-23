@@ -181,8 +181,13 @@ export class BrawlHall extends DurableObject {
 
   async partyInfo(code, pass) {
     try {
-      const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(new Request("https://internal/internal/party/check", {
-        method: "POST", body: JSON.stringify({ code, pass: typeof pass === "string" ? pass.slice(0, 64) : "" }) }));
+      const body = JSON.stringify({ code, pass: typeof pass === "string" ? pass.slice(0, 64) : "" });
+      const relay = String(this.env.CLASH_RELAY || "").replace(/\/$/, "");                    // 한국 서버를 쓰는 중이면 파티 확인도 거기로
+      if (/^https:\/\/[a-z0-9.-]+$/i.test(relay)) {
+        const res = await fetch(relay + "/internal/party/check", { method: "POST", body, headers: this.env.RELAY_KEY ? { "x-relay-key": this.env.RELAY_KEY } : {}, signal: AbortSignal.timeout(4000) });
+        return await res.json();
+      }
+      const res = await this.env.CLASH_HALL.get(this.env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(new Request("https://internal/internal/party/check", { method: "POST", body }));
       return await res.json();
     } catch (e) { return { ok: false }; }
   }

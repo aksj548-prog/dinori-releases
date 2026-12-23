@@ -1,0 +1,10 @@
+# 주소(예: 123-45-67-89.nip.io)는 setup.sh 가 채워 줘요. 인증서(https)는 Caddy 가 알아서 받고 갱신해요.
+__HOST__ {
+	encode off
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+		transport http {
+			keepalive 30s
+		}
+	}
+}

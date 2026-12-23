@@ -1,0 +1,18 @@
+[Unit]
+Description=Dinori Clash relay (한국 서버)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dinori
+WorkingDirectory=/opt/dinori-releases/relay
+Environment=PORT=8787
+Environment=HOST=127.0.0.1
+EnvironmentFile=-/etc/dinori-clash.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -19,6 +19,8 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Community"] }, { "tag": "v2", "new_sqlite_classes": ["Accounts"] }, { "tag": "v3", "new_sqlite_classes": ["BrawlHall"] }, { "tag": "v4", "new_sqlite_classes": ["ClashHallDO"] }],
   "vars": {
     // 관리자 비밀번호의 SHA-256 (비밀번호 자체는 저장소에 없음)
-    "ADMIN_HASH": "0de98070fcc00d9dd2df5d4f4ab122f93cc728499327b968c1dad3f1523730e1"
+    "ADMIN_HASH": "0de98070fcc00d9dd2df5d4f4ab122f93cc728499327b968c1dad3f1523730e1",
+    // 한국 서버(relay/ 폴더)를 설치한 뒤 주소를 넣으면 클라이언트가 그쪽으로 접속해요 (예: "https://123-45-67-89.nip.io") — 비우면 Cloudflare 방을 그대로 써요
+    "CLASH_RELAY": ""
   }
 }

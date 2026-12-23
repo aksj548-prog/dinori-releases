@@ -172,6 +172,10 @@ export default {
     }
     if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/"))     // 계정 연동 · 클라우드 저장
       return env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
+    if (url.pathname === "/api/clash/endpoint" && req.method === "GET") {   // 한국 서버 주소 안내 — 비어 있으면 클라이언트가 이 서버(Cloudflare)를 그대로 써요
+      const r = String(env.CLASH_RELAY || "").replace(/\/$/, "");
+      return Response.json({ url: /^https:\/\/[a-z0-9.-]+$/i.test(r) ? r.replace("https://", "wss://") + "/api/clash/" : null }, { headers: { "cache-control": "no-store" } });
+    }
     if (url.pathname.startsWith("/api/clash/"))                          // 대격돌 실유저 매칭 (로비·방 하나로 — 락스텝 중계)
       return env.CLASH_HALL.get(env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(req);   // 한국 가까이 — 옛 "main" 방은 미국 쪽이라 입력이 0.2초씩 늦었음
     if (url.pathname.startsWith("/api/brawl/")) {                        // 대난투극 온라인 (로비 하나 · 판마다 방 하나)
