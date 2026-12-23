@@ -4,7 +4,7 @@
 //  · 입찰금 · 대금 · 공룡 소유권이 같은 SQLite 안에서 한꺼번에 바뀌어서, 중간에 멈춰도 한쪽만 바뀌지 않아요
 //  · 공룡은 서버 장부(trade_dino)에 올라간 것만 팔 수 있고, 팔린 공룡은 소유자가 바뀌어서 옛 세이브로 되돌려도 다시 못 팔아요
 //  · 마감 정산은 «지연 정산» — 누가 교역소를 부르는 순간 마감 지난 경매를 전부 정산해요 (알람 없이도 결과는 같아요)
-import { KINDS, cleanSnap, recommend, isSpecial, tradePower, DEFAULT_RATE } from "./trade_value.js";
+import { KINDS, cleanSnap, recommend, isSpecial, isGear, tradePower, DEFAULT_RATE } from "./trade_value.js";
 
 const DAY = 86400e3, HOUR = 3600e3, KST = 9 * HOUR;
 export const TRADE_VER = 1;                       // 클라이언트와 맞춰야 하는 교역 프로토콜 번호
@@ -14,7 +14,7 @@ const ORD_COINS = ["ammo", "amber"], SP_COINS = ["hwa"];
 const DEF_CFG = {
   on: 1, sp_on: 1, fee_pct: 5, hold_days: 0, elig_days: 0, elig_days_sp: 0, max_open: 50, max_day: 100,
   dep_ammo: 200000, dep_amber: 200, sp_floor: 0, resale_hours: 0, inc_pct: 5, ext_min: 5, ext_max: 6,
-  buy_ammo: 1, buy_amber: 375, buy_cap: 20000,                       // 화패 구입: 암모나이트 1 → 화패 1 · 호박 1 → 화패 375 (암모나이트 환산) · 하루 구입 상한(화패)
+  buy_ammo: 1 / 30, buy_amber: 1 / 5, buy_cap: 20000,               // 화패 구입: 암모나이트 30개 → 화패 1 · 호박 5개 → 화패 1 · 하루 구입 상한(화패)
   exp_day: 10, exp_chance: 0.3, exp_min: 3000, exp_max: 10000, exp_gap: 20,   // 신생대 탐험: 하루 입장 10회 · 클리어당 화패 드랍 확률/수량 · 입장 뒤 최소 클리어 시간(초)
   rate: DEFAULT_RATE,
 };
@@ -208,7 +208,7 @@ function write(A, aid, op, body, cfg, now, ctx) {
     const coin = String(body.coin || ""), n = Math.trunc(+body.n);
     if (!ORD_COINS.includes(coin) || !(n > 0) || n > 1e9) return E("잘못된 요청이에요");
     const bad = eligible(A, aid, cfg, true, ctx); if (bad) return E(bad, 403);
-    const hwa = Math.floor(n * cfg["buy_" + coin]), used = buyUsed(A, aid, now);
+    const hwa = Math.floor(n * cfg["buy_" + coin] + 1e-9), used = buyUsed(A, aid, now);
     if (hwa < 1) return E("너무 적어요");
     if (used + hwa > cfg.buy_cap) return E(`하루에 교역 화패를 ${cfg.buy_cap.toLocaleString("en-US")}까지만 살 수 있어요`, 409, { left: Math.max(0, cfg.buy_cap - used) });
     const w = tw(A, aid), day = kstDayStart(now);
@@ -273,7 +273,8 @@ function listDino(A, aid, body, cfg, now, ctx) {
   //  tid 가 없으면 게임 안 공룡 번호(lid)로 «이 계정의 이 공룡»을 한 번만 올려요 — 통신이 끊겨 다시 올려도 복제되지 않아요
   let uid = String(body.tid || ""), lid = Math.trunc(+body.lid);
   if (!uid) {
-    if (!(lid >= 1 && lid <= 1e9)) return E("공룡 번호가 필요해요");
+    const g = isGear(snap.kind);                                              // 장신구는 번호가 10억 + 장신구 번호 (공룡 번호와 겹치지 않게)
+    if (!(g ? lid > 1e9 && lid <= 2e9 : lid >= 1 && lid <= 1e9)) return E(g ? "장신구 번호가 필요해요" : "공룡 번호가 필요해요");
     uid = A.sql.exec("SELECT uid FROM trade_lid WHERE aid=? AND lid=?", aid, lid).toArray()[0]?.uid || "";
   }
   let row = uid ? A.sql.exec("SELECT * FROM trade_dino WHERE uid=?", uid).toArray()[0] : null;
@@ -283,7 +284,8 @@ function listDino(A, aid, body, cfg, now, ctx) {
     if (row.state !== "own") return E(row.state === "listed" ? "이미 경매에 올라가 있어요" : "수령 대기 중인 공룡이에요", 409);
     if (row.tradable > now) return E("산 공룡은 잠시 뒤에 다시 팔 수 있어요", 409, { wait: Math.ceil((row.tradable - now) / 60000) });
     const old = snapOf(row);
-    if (old.kind !== snap.kind || snap.level < old.level || snap.brk < old.brk) return E("장부와 맞지 않는 공룡이에요", 409);
+    if (isGear(snap.kind) ? (old.kind !== snap.kind || old.src !== snap.src || old.bonus !== snap.bonus || old.mul !== snap.mul || snap.plus < old.plus)
+        : (old.kind !== snap.kind || snap.level < old.level || snap.brk < old.brk)) return E("장부와 맞지 않는 공룡이에요", 409);
   }
   const rec = recommend(snap, coin, cfg), start = Math.trunc(+body.start), MAXP = 1e9;   // 가격 제한은 두지 않고 정수 범위만 지켜요 (위조 방지 외 제한 없음)
   if (!(start >= 1 && start <= MAXP)) return E(`시작가는 1 ~ ${MAXP.toLocaleString("en-US")} 사이여야 해요`, 409, { lo: 1, hi: MAXP, rec: rec.price });
@@ -300,7 +302,7 @@ function listDino(A, aid, body, cfg, now, ctx) {
     const bought = A.sql.exec("SELECT COUNT(*) n FROM trade_auction WHERE bidder=? AND special=1 AND state='sold'", aid).one().n;
     if (has - bought + 1 > Math.floor(spent / 3) + dna + 1) flag = 1;          // +1 은 첫 무료 소환 · 산 특수종은 되팔아도 괜찮아요
   }
-  if (!row) { uid = "d" + rid(9); A.sql.exec("INSERT INTO trade_dino(uid,aid,snap,state,created,updated) VALUES(?,?,?,?,?,?)", uid, aid, JSON.stringify(snap), "own", now, now); A.sql.exec("INSERT INTO trade_lid VALUES(?,?,?)", aid, lid, uid); }
+  if (!row) { uid = (isGear(snap.kind) ? "g" : "d") + rid(9); A.sql.exec("INSERT INTO trade_dino(uid,aid,snap,state,created,updated) VALUES(?,?,?,?,?,?)", uid, aid, JSON.stringify(snap), "own", now, now); A.sql.exec("INSERT INTO trade_lid VALUES(?,?,?)", aid, lid, uid); }
   else A.sql.exec("UPDATE trade_dino SET snap=?, updated=? WHERE uid=?", JSON.stringify(snap), now, uid);
   A.sql.exec("UPDATE trade_dino SET state='listed', updated=? WHERE uid=?", now, uid);
   const id = A.sql.exec("INSERT INTO trade_auction(uid,seller,coin,special,kind,start,buyout,cur,created,ends,state,rec,power,flag) VALUES(?,?,?,?,?,?,?,?,?,?,'open',?,?,?) RETURNING id",
@@ -339,6 +341,8 @@ const SEL = "SELECT a.*, d.snap, n.nick FROM trade_auction a JOIN trade_dino d O
 function browse(A, q, now) {
   const where = ["a.state='open'", "a.ends>?"], args = [now];
   const coin = q.get("coin"); if (coin && LOCAL.includes(coin)) { where.push("a.coin=?"); args.push(coin); }
+  if (q.get("gear") === "1") where.push("a.kind LIKE 'g:%'");               // 장신구 경매만
+  else where.push("a.kind NOT LIKE 'g:%'");                                  // 공룡 경매에는 장신구가 섞이지 않게
   const sp = q.get("special"); if (sp === "0" || sp === "1") { where.push("a.special=?"); args.push(+sp); }
   const kind = q.get("kind"); if (kind && KINDS[kind]) { where.push("a.kind=?"); args.push(kind); }
   const order = { price: "a.cur ASC", power: "a.power DESC", ends: "a.ends ASC" }[q.get("sort")] || "a.ends ASC";

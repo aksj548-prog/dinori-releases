@@ -33,6 +33,7 @@ export function tradePower(d) {
   return Math.trunc(p);
 }
 
+export const isGear = kind => typeof kind === "string" && kind.startsWith("g:");
 export const isSpecial = kind => !!(KINDS[kind] && KINDS[kind][5]);
 export const rankOf = kind => (KINDS[kind] ? KINDS[kind][6] : "");
 
@@ -40,6 +41,7 @@ export const rankOf = kind => (KINDS[kind] ? KINDS[kind][6] : "");
 export function cleanSnap(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
   const kind = String(s.kind || "");
+  if (isGear(kind)) return cleanGear(s, kind);
   if (!KINDS[kind]) return { error: "알 수 없는 공룡이에요" };
   const int = (v, lo, hi) => { const n = Math.trunc(+v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
   const level = int(s.level, 1, DATA.level_max); if (level === null) return { error: "레벨이 올바르지 않아요" };
@@ -61,6 +63,44 @@ export function cleanSnap(raw) {
   }
   const exp = int(s.exp ?? 0, 0, 1e9);
   return { snap: { kind, level, exp: exp ?? 0, grade, iv, brk, slv, passives, shiny: s.shiny ? 1 : 0, name: String(s.name || "").slice(0, 12).replace(/[<>&"]/g, "") } };
+}
+
+/** 장신구 스냅샷 — 알려진 장신구 · 강화 0~10 · 얻은 길마다 허용되는 보너스 범위 (말이 안 되는 값은 error) */
+function cleanGear(s, kind) {
+  const G = DATA.gear, k = kind.slice(2);
+  if (!Object.prototype.hasOwnProperty.call(G.base, k)) return { error: "알 수 없는 장신구예요" };
+  const plus = Math.trunc(+(s.plus ?? 0));
+  if (!(plus >= 0 && plus <= G.max_plus)) return { error: "강화 값이 올바르지 않아요" };
+  const src = String(s.src || "buy");
+  if (!Object.prototype.hasOwnProperty.call(G.origin, src)) return { error: "장신구 출처가 올바르지 않아요" };
+  const rare = G.rare.includes(k) || G.raid.includes(k), only = G.merchant_only.includes(k);
+  if (src === "buy" && (rare || only)) return { error: "상점에서 살 수 없는 장신구예요" };
+  const b = Number(s.bonus ?? 0);
+  if (!Number.isFinite(b)) return { error: "장신구 보너스가 올바르지 않아요" };
+  const EPS = 1e-6;
+  let bonus = 0, mul = 1;
+  if (src === "reward") {
+    const [lo, hi] = rare ? G.rare_bonus : G.reward_bonus;
+    if (b < lo - EPS || b > hi + EPS) return { error: "장신구 보너스가 올바르지 않아요" };
+    bonus = b;
+  } else if (src === "merchant") {
+    if (Math.abs(b - G.merchant_bonus) > EPS) return { error: "장신구 보너스가 올바르지 않아요" };
+    const m = Number(s.mul ?? 1);
+    if (!(m >= 1 - EPS && m <= G.merchant_mul_max + EPS)) return { error: "장신구 배율이 올바르지 않아요" };
+    bonus = G.merchant_bonus; mul = m;
+  } else if (b !== 0) return { error: "장신구 보너스가 올바르지 않아요" };
+  return { snap: { kind, gear: 1, plus, src, bonus: Math.round(bonus * 1e4) / 1e4, mul: Math.round(mul * 1e3) / 1e3 } };
+}
+
+/** 장신구 값 (암모나이트, 정수) — 게임 tradeval.gear_score 와 같은 순서로 곱해요 */
+export function gearScore(d) {
+  const G = DATA.gear, k = d.kind.slice(2);
+  let v = G.base[k];
+  v *= 1 + (d.bonus || 0) * G.bonus_w;
+  v *= d.mul || 1;
+  v += G.cum[clamp(d.plus | 0, 0, G.max_plus)] * G.stone;
+  v *= G.origin[d.src] ?? 1;                                // 얻은 길은 강화에 든 값까지 통째로 (드랍 > 상점)
+  return Math.floor(v + 0.5);
 }
 
 // ── 추천가 ──
@@ -99,6 +139,11 @@ export function niceRound(n) {
 
 /** → { p, v, price, parts } — coin 은 ammo | amber | hwa. v 는 추천가 점수 */
 export function recommend(snap, coin, cfg = {}) {
+  if (isGear(snap.kind)) {                                  // 장신구: 값이 곧 암모나이트 가격 (호박은 1,500개 = 1개)
+    const v = gearScore(snap);
+    const price = coin === "amber" ? v / 1500 : v;
+    return { p: v, v, price: niceRound(price), parts: { p: v, v } };
+  }
   const p = tradePower(snap), sp = isSpecial(snap.kind), r = KINDS[snap.kind];
   const v = tradeScore(snap);
   const rate = (cfg.rate || DEFAULT_RATE)[coin];
