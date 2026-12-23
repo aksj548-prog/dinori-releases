@@ -16,8 +16,11 @@ const DEF_CFG = {
   dep_ammo: 200000, dep_amber: 200, sp_floor: 0, resale_hours: 0, inc_pct: 5, ext_min: 5, ext_max: 6,
   buy_ammo: 1 / 30, buy_amber: 1 / 5, buy_cap: 20000,               // 화패 구입: 암모나이트 30개 → 화패 1 · 호박 5개 → 화패 1 · 하루 구입 상한(화패)
   exp_day: 10, exp_chance: 0.3, exp_min: 3000, exp_max: 10000, exp_gap: 20,   // 신생대 탐험: 하루 입장 10회 · 클리어당 화패 드랍 확률/수량 · 입장 뒤 최소 클리어 시간(초)
+  ceno_k: 6, ceno_base: 30, ceno_rate: 1.2, ceno_lost: 180,         // 신생대 탐험 RPG(1.0.70): 점수×맵 계수×6 = 화패 · 처치 수 상한 = 30 + 초×1.2 · 보고가 이만큼(초) 끊기면 서버가 마지막 보고로 정산
   rate: DEFAULT_RATE,
 };
+const CENO_MAPK = [0, 1.0, 1.25, 1.55, 1.9, 2.3];                    // 맵 1~5 보상 계수 (클라이언트 ceno_data.MAPS 와 같아야 해요)
+const CENO_KEYS = ["ks", "km", "kl", "es", "em", "el"];
 const rid = (n = 10) => [...crypto.getRandomValues(new Uint8Array(n))].map(x => x.toString(16).padStart(2, "0")).join("");
 const J = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 const err = (m, s = 400, extra = {}) => J({ error: m, ...extra }, s);
@@ -29,6 +32,11 @@ export function tradeInit(A) {
     CREATE TABLE IF NOT EXISTS trade_wallet(aid TEXT PRIMARY KEY, ammo INTEGER DEFAULT 0, amber INTEGER DEFAULT 0, hwa INTEGER DEFAULT 0, dep_day INTEGER DEFAULT 0, dep_ammo INTEGER DEFAULT 0, dep_amber INTEGER DEFAULT 0, buy_day INTEGER DEFAULT 0, buy_n INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS trade_explore(id INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, day INTEGER, entered INTEGER, cleared INTEGER DEFAULT 0, hwa INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS trade_x_aid ON trade_explore(aid, day);
+    CREATE TABLE IF NOT EXISTS trade_ceno(id INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, day INTEGER, map INTEGER, entered INTEGER, last_beat INTEGER, sec INTEGER DEFAULT 0,
+      ks INTEGER DEFAULT 0, km INTEGER DEFAULT 0, kl INTEGER DEFAULT 0, es INTEGER DEFAULT 0, em INTEGER DEFAULT 0, el INTEGER DEFAULT 0,
+      state TEXT DEFAULT 'open', hwa INTEGER DEFAULT 0, score INTEGER DEFAULT 0, auto INTEGER DEFAULT 0, closed INTEGER);
+    CREATE INDEX IF NOT EXISTS trade_c_aid ON trade_ceno(aid, day);
+    CREATE INDEX IF NOT EXISTS trade_c_open ON trade_ceno(state, last_beat);
     CREATE TABLE IF NOT EXISTS tlog(ref TEXT PRIMARY KEY, aid TEXT, coin TEXT, delta INTEGER, reason TEXT, created INTEGER);
     CREATE INDEX IF NOT EXISTS tlog_aid ON tlog(aid, created);
     CREATE TABLE IF NOT EXISTS trade_dino(uid TEXT PRIMARY KEY, aid TEXT, snap TEXT, state TEXT, trades INTEGER DEFAULT 0, tradable INTEGER DEFAULT 0, created INTEGER, updated INTEGER);
@@ -54,7 +62,7 @@ export function tradeCfg(A) {
   return c;
 }
 const CFG_RANGE = { on: [0, 1], sp_on: [0, 1], fee_pct: [0, 30], hold_days: [0, 30], elig_days: [0, 60], elig_days_sp: [0, 60], max_open: [1, 50], max_day: [1, 100], dep_ammo: [0, 1e7], dep_amber: [0, 1e5], sp_floor: [0, 2], resale_hours: [0, 720], inc_pct: [1, 50], ext_min: [0, 30], ext_max: [0, 20],
-  buy_ammo: [0.01, 1000], buy_amber: [0.01, 1e5], buy_cap: [0, 1e9], exp_day: [0, 100], exp_chance: [0, 1], exp_min: [1, 1e7], exp_max: [1, 1e7], exp_gap: [0, 600] };
+  buy_ammo: [0.01, 1000], buy_amber: [0.01, 1e5], buy_cap: [0, 1e9], exp_day: [0, 100], exp_chance: [0, 1], exp_min: [1, 1e7], exp_max: [1, 1e7], exp_gap: [0, 600], ceno_k: [0, 1000], ceno_base: [0, 1e4], ceno_rate: [0, 100], ceno_lost: [30, 3600] };
 /** 운영 도구가 설정을 바꿈 — 범위 밖이면 거절 */
 export function tradeCfgSet(A, key, val) {
   if (key === "rate") {
@@ -112,6 +120,10 @@ export function tradeSweep(A, now = Date.now()) {
       if (A.sql.exec("DELETE FROM trade_pending WHERE id=? AND frozen=0", p.id).rowsWritten) move(A, p.aid, p.coin, p.n, `tpay:${p.id}`, "trade_release");
     });
   A.sql.exec("DELETE FROM trade_req WHERE created<?", now - 2 * DAY);
+  // 신생대 탐험 RPG: 보고가 끊긴 입장 기록은 마지막 보고 기준으로 서버가 정산 (게임을 껐거나 통신이 끊긴 경우)
+  const lost = tradeCfg(A).ceno_lost * 1000;
+  for (const r of A.sql.exec("SELECT * FROM trade_ceno WHERE state='open' AND last_beat<? LIMIT 100", now - lost).toArray())
+    A.storage.transactionSync(() => cenoSettle(A, r, now, 1));
 }
 
 function settle(A, id, now, cfg = tradeCfg(A)) {
@@ -153,7 +165,7 @@ export function tradeAcct(A, aid, p, method, body, q, ctx) {
   tradeSweep(A, now);
   const cfg = tradeCfg(A);
   if (op === "info") return J({ ver: TRADE_VER, on: !!cfg.on, sp_on: !!cfg.sp_on, fee_pct: cfg.fee_pct, hold_days: cfg.hold_days, inc_pct: cfg.inc_pct, rate: cfg.rate, max_open: cfg.max_open, max_day: cfg.max_day, dep_ammo: cfg.dep_ammo, dep_amber: cfg.dep_amber,
-    buy: { ammo: cfg.buy_ammo, amber: cfg.buy_amber, cap: cfg.buy_cap, used: buyUsed(A, aid, Date.now()) }, explore: { day: cfg.exp_day, left: Math.max(0, cfg.exp_day - exploreToday(A, aid, Date.now())) }, wallet: view(A, aid) });
+    buy: { ammo: cfg.buy_ammo, amber: cfg.buy_amber, cap: cfg.buy_cap, used: buyUsed(A, aid, Date.now()) }, explore: { day: cfg.exp_day, left: Math.max(0, cfg.exp_day - exploreToday(A, aid, Date.now()) - cenoToday(A, aid, Date.now())) }, wallet: view(A, aid) });
   if (method === "GET") {
     if (op === "browse") return browse(A, q, now);
     if (op === "auction") return auctionView(A, q.get("id") | 0, aid, now);
@@ -170,6 +182,7 @@ export function tradeAcct(A, aid, p, method, body, q, ctx) {
     A.sql.exec("UPDATE trade_dino SET state='own', updated=? WHERE uid=? AND aid=? AND state='claim'", now, uid, aid);
     return J({ ok: true });
   }
+  if (op === "ceno_beat") return cenoBeat(A, aid, body, cfg, now);          // 진행 보고 — 가볍고 되풀이해도 안전해서 ref 없이 받아요
   // 아래는 전부 쓰기 — 같은 ref 로 다시 오면 처음 결과를 그대로 돌려줘요 (통신 끊김 뒤 재시도)
   const ref = String(body.ref || "");
   if (!REF_RE.test(ref)) return err("잘못된 요청이에요");
@@ -217,6 +230,7 @@ function write(A, aid, op, body, cfg, now, ctx) {
     return OK({ coin, n, hwa, wallet: view(A, aid) });
   }
   if (op === "explore_enter" || op === "explore_clear") return explore(A, aid, op, body, cfg, now, ctx);
+  if (op === "ceno_enter" || op === "ceno_clear") return ceno(A, aid, op, body, cfg, now, ctx);
   if (op === "list") return listDino(A, aid, body, cfg, now, ctx);
   if (op === "bid" || op === "buyout") return bid(A, aid, body, cfg, now, ctx, op === "buyout");
   if (op === "cancel") {
@@ -237,6 +251,7 @@ function write(A, aid, op, body, cfg, now, ctx) {
 }
 
 const buyUsed = (A, aid, now) => { const w = tw(A, aid); return w.buy_day === kstDayStart(now) ? w.buy_n | 0 : 0; };
+const cenoToday = (A, aid, now) => A.sql.exec("SELECT COUNT(*) n FROM trade_ceno WHERE aid=? AND day=?", aid, kstDayStart(now)).one().n;
 const exploreToday = (A, aid, now) => A.sql.exec("SELECT COUNT(*) n FROM trade_explore WHERE aid=? AND day=?", aid, kstDayStart(now)).one().n;
 
 /** 신생대 탐험 — 특수종만 입장 · 하루 입장 제한 · 입장 1번에 드랍 굴림 1번 (서버가 굴려서 세이브를 고쳐도 못 늘려요) */
@@ -245,7 +260,7 @@ function explore(A, aid, op, body, cfg, now, ctx) {
     const bad = eligible(A, aid, cfg, true, ctx); if (bad) return E(bad, 403);
     const kinds = Array.isArray(body.kinds) ? body.kinds.slice(0, 12) : [];
     if (!kinds.length || !kinds.every(k => typeof k === "string" && isSpecial(k))) return E("특수종만 입장할 수 있어요");
-    const used = exploreToday(A, aid, now);
+    const used = exploreToday(A, aid, now) + cenoToday(A, aid, now);
     if (used >= cfg.exp_day) return E(`신생대 탐험은 하루 ${cfg.exp_day}번만 들어갈 수 있어요`, 409, { left: 0 });
     const id = A.sql.exec("INSERT INTO trade_explore(aid,day,entered) VALUES(?,?,?) RETURNING id", aid, kstDayStart(now), now).one().id;
     return OK({ entry: id, left: cfg.exp_day - used - 1 });
@@ -371,7 +386,7 @@ export function tradeErase(A, aid, now = Date.now()) {
     A.sql.exec("UPDATE trade_auction SET cur=start, bidder=NULL WHERE id=?", a.id);
   A.sql.exec("UPDATE trade_auction SET seller='' WHERE seller=?", aid);
   A.sql.exec("UPDATE trade_auction SET bidder=NULL WHERE bidder=? AND state!='open'", aid);
-  for (const t of ["trade_wallet", "tlog", "trade_pending", "trade_ban", "trade_lid", "trade_explore"]) A.sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
+  for (const t of ["trade_wallet", "tlog", "trade_pending", "trade_ban", "trade_lid", "trade_explore", "trade_ceno"]) A.sql.exec(`DELETE FROM ${t} WHERE aid=?`, aid);
   A.sql.exec("DELETE FROM trade_dino WHERE aid=?", aid);
   A.sql.exec("DELETE FROM trade_req WHERE ref LIKE ?", aid + ":%");
 }
@@ -433,3 +448,63 @@ export function tradeOps(A, S, p, req, body, q, need, deny, ip, ctx) {
   return null;
 }
 export { tradePower };
+
+// ───────────── 신생대 탐험 RPG (1.0.70) ─────────────
+//  · 입장 1번 = 하루 입장 1번 (옛 탐험 입장과 합쳐서 세요) · 같은 ref 로 다시 불러도 한 번만
+//  · 클라이언트는 30초마다 진행(시간 · 처치)을 보고하고, 서버는 «걸린 시간 · 처치 속도 · 줄어들지 않음»을 검사해요
+//  · 끝날 때(전멸 · 나가기) 클라이언트가 최종 값을 보내고, 통신이 끊기면 마지막 보고 기준으로 서버가 정산해요 (한 입장 = 정산 한 번)
+//  · 화패 = round(점수 × 맵 계수 × ceno_k) · 상한 없음
+function cenoClean(row, st, now, cfg) {
+  if (!st || typeof st !== "object") return null;
+  const o = { sec: Math.trunc(+st.sec) };
+  for (const k of CENO_KEYS) o[k] = Math.trunc(+st[k]);
+  for (const k of ["sec", ...CENO_KEYS]) if (!(o[k] >= 0 && o[k] <= 1e6)) return null;
+  if (o.sec > (now - row.entered) / 1000 + 10) return null;                                   // 실제 흐른 시간보다 오래 버텼다고 못 해요
+  if (o.sec < row.sec) return null;
+  for (const k of CENO_KEYS) if (o[k] < row[k]) return null;                                    // 줄어드는 보고는 거절
+  if (o.ks + o.km + o.kl > cfg.ceno_base + o.sec * cfg.ceno_rate) return null;                  // 처치 속도 상한
+  if (o.es > o.ks || o.em > o.km || o.el > o.kl) return null;                                   // 엘리트는 처치 수 안에서
+  return o;
+}
+const cenoScore = r => (r.ks + 2 * r.km + 4 * r.kl) + 2 * (r.es + 2 * r.em + 4 * r.el);        // 엘리트는 ×3 (= 기본 + 추가 2배)
+
+function cenoSettle(A, row, now, auto, cfg = tradeCfg(A)) {
+  const score = cenoScore(row), n = Math.round(score * (CENO_MAPK[row.map] || 1) * cfg.ceno_k);
+  A.sql.exec("UPDATE trade_ceno SET state='done', hwa=?, score=?, auto=?, closed=? WHERE id=? AND state='open'", n, score, auto ? 1 : 0, now, row.id);
+  if (n) move(A, row.aid, "hwa", n, `tc:${row.id}`, "trade_ceno");
+  return { n, score, auto: !!auto };
+}
+
+function ceno(A, aid, op, body, cfg, now, ctx) {
+  if (op === "ceno_enter") {
+    const bad = eligible(A, aid, cfg, true, ctx); if (bad) return E(bad, 403);
+    const kinds = Array.isArray(body.kinds) ? body.kinds.slice(0, 12) : [];
+    if (!kinds.length || !kinds.every(k => typeof k === "string" && isSpecial(k))) return E("특수종만 입장할 수 있어요");
+    const map = Math.trunc(+body.map);
+    if (!(map >= 1 && map <= 5)) return E("없는 맵이에요");
+    const live = A.sql.exec("SELECT 1 FROM trade_ceno WHERE aid=? AND state='open' AND last_beat>=?", aid, now - cfg.ceno_lost * 1000).toArray();
+    if (live.length) return E("끝나지 않은 신생대 탐험이 있어요 — 잠시 뒤에 다시 들어가세요", 409);
+    const used = exploreToday(A, aid, now) + cenoToday(A, aid, now);
+    if (used >= cfg.exp_day) return E(`신생대 탐험은 하루 ${cfg.exp_day}번만 들어갈 수 있어요`, 409, { left: 0 });
+    const id = A.sql.exec("INSERT INTO trade_ceno(aid,day,map,entered,last_beat) VALUES(?,?,?,?,?) RETURNING id", aid, kstDayStart(now), map, now, now).one().id;
+    return OK({ entry: id, left: cfg.exp_day - used - 1 });
+  }
+  const row = A.sql.exec("SELECT * FROM trade_ceno WHERE id=? AND aid=?", body.entry | 0, aid).toArray()[0];
+  if (!row) return E("입장 기록이 없어요", 404);
+  if (row.state === "done") return OK({ n: row.hwa, score: row.score, late: !!row.auto, again: true, wallet: view(A, aid) });
+  const fin = body.stats ? cenoClean(row, body.stats, now, cfg) : null;                         // 최종 값이 이상하면 마지막 보고 기준으로
+  if (fin) A.sql.exec("UPDATE trade_ceno SET sec=?, ks=?, km=?, kl=?, es=?, em=?, el=?, last_beat=? WHERE id=?", fin.sec, fin.ks, fin.km, fin.kl, fin.es, fin.em, fin.el, now, row.id);
+  const cur = A.sql.exec("SELECT * FROM trade_ceno WHERE id=?", row.id).one();
+  const r = cenoSettle(A, cur, now, body.stats ? 0 : 1, cfg);
+  return OK({ n: r.n, score: r.score, late: r.auto, wallet: view(A, aid) });
+}
+
+function cenoBeat(A, aid, body, cfg, now) {
+  const row = A.sql.exec("SELECT * FROM trade_ceno WHERE id=? AND aid=?", body.entry | 0, aid).toArray()[0];
+  if (!row) return err("입장 기록이 없어요", 404);
+  if (row.state !== "open") return err("이미 정산된 탐험이에요", 409, { done: true });
+  const o = cenoClean(row, body.stats, now, cfg);
+  if (!o) return err("진행 보고가 맞지 않아요", 409);
+  A.sql.exec("UPDATE trade_ceno SET sec=?, ks=?, km=?, kl=?, es=?, em=?, el=?, last_beat=? WHERE id=?", o.sec, o.ks, o.km, o.kl, o.es, o.em, o.el, now, row.id);
+  return J({ ok: true });
+}
