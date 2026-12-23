@@ -16,7 +16,7 @@ const DEF_CFG = {
   dep_ammo: 200000, dep_amber: 200, sp_floor: 0, resale_hours: 0, inc_pct: 5, ext_min: 5, ext_max: 6,
   buy_ammo: 1 / 30, buy_amber: 1 / 5, buy_cap: 20000,               // 화패 구입: 암모나이트 30개 → 화패 1 · 호박 5개 → 화패 1 · 하루 구입 상한(화패)
   exp_day: 10, exp_chance: 0.3, exp_min: 3000, exp_max: 10000, exp_gap: 20,   // 신생대 탐험: 하루 입장 10회 · 클리어당 화패 드랍 확률/수량 · 입장 뒤 최소 클리어 시간(초)
-  ceno_k: 6, ceno_base: 30, ceno_rate: 1.2, ceno_lost: 180,         // 신생대 탐험 RPG(1.0.70): 점수×맵 계수×6 = 화패 · 처치 수 상한 = 30 + 초×1.2 · 보고가 이만큼(초) 끊기면 서버가 마지막 보고로 정산
+  ceno_k: 6, ceno_base: 60, ceno_rate: 4, ceno_lost: 180,           // 신생대 탐험 RPG(1.0.70): 점수×맵 계수×6 = 화패 · 처치 수 상한 = 60 + 초×4 · 보고가 이만큼(초) 끊기면 서버가 마지막 보고로 정산
   rate: DEFAULT_RATE,
 };
 const CENO_MAPK = [0, 1.0, 1.25, 1.55, 1.9, 2.3];                    // 맵 1~5 보상 계수 (클라이언트 ceno_data.MAPS 와 같아야 해요)
