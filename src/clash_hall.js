@@ -16,6 +16,8 @@ export const TICK_MS = 10;                 // 서버 시계 간격 (0.033초 묶
 const STEP_MS = 1000 / 120;                // 클라이언트 판 계산 한 스텝
 const TT_OK = new Set([4, 6]);
 export const DRAFT_MS = 30000;
+export const HOLD_MS = 75000;             // 12/24 판 도중 연결이 끊긴 사람의 자리를 이만큼 비워 둠 — 그 안에 돌아오면 같은 판으로 이어짐 (넘으면 AI 가 이어받음)
+const REPLAY_CHUNK = 1200;                 // 돌아온 사람에게 놓친 묶음을 나눠 보내는 크기
 export const READY_MS = 15000;
 const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
 const RANKED_MAX_WAIT = 300000;                                // 랭크는 AI 로 채우지 않으니 상대가 없으면 5분 뒤 접고 알려 줌
@@ -133,6 +135,11 @@ export class ClashHall {
     if (c.party) this.partyRemove(c);
     const room = c.room;
     if (!room) return;
+    if (room.phase === "game" && c.tok && !c.done && !c.bye && !c.gone && !room.desynced) {
+      c.held = true; c.heldEnd = this.now() + HOLD_MS;     // 12/24 끊겨도 판은 계속 — 자리는 잠시 비워 둠 (돌아오면 resume)
+      c.send = () => {};
+      return;
+    }
     c.room = null;
     c.gone = true;
     if (room.ranked && room.phase !== "game") return this.abortRanked(room);
@@ -160,6 +167,8 @@ export class ClashHall {
       case "pidle": return this.pidle(c);
       case "pick": return this.pick(c, m);
       case "ready": return this.ready(c);
+      case "resume": return this.resume(c, m);
+      case "bye": c.bye = true; return;
       case "c": return this.commands(c, m);
       case "h": return this.hash(c, m);
       case "done": c.done = true; return;
@@ -302,7 +311,7 @@ export class ClashHall {
     const room = {
       id, ranked: first.ranked, size: first.size, mode: first.mode, map: first.map, phase: "draft", players: [], cmds: [], turn: 0,
       seed: Math.floor(this.random() * 2 ** 31), draftEnd: this.now() + DRAFT_MS, readyEnd: 0, nextTurn: 0, hashes: new Map(),
-      desynced: false, tt: first.tt || 6, turnMs: (first.tt || 6) * STEP_MS,
+      desynced: false, log: [], tt: first.tt || 6, turnMs: (first.tt || 6) * STEP_MS,
     };
     const next = [0, 0];
     const hasParty = units.some((u) => u.length > 1);
@@ -312,13 +321,15 @@ export class ClashHall {
       const team = hasParty ? teamOf.get(c) : i % 2;
       c.state = "room"; c.room = room; c.team = team; c.slot = next[team]++; c.done = false; c.ready = false; c.gone = false;
       c.pickKind = c.kind; c.lock = false;
+      c.tok = Math.floor(this.random() * 2 ** 52).toString(36) + Math.floor(this.random() * 2 ** 52).toString(36);
+      c.held = false; c.bye = false;
       room.players.push(c);
     });
     for (const c of humans) if (c.group) { const g = c.group; g.queued.delete(c); c.group = null; if (!g.queued.size) this.partyIdle(g); }
     this.rooms.set(id, room);
     const players = room.players.map((p) => ({ team: p.team, slot: p.slot, nick: p.nick }));
     for (const p of room.players) {
-      p.send({ t: "matched", ranked: room.ranked, room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000, tt: room.tt });
+      p.send({ t: "matched", ranked: room.ranked, room: id, size: room.size, mode: room.mode, map: room.map, you: { team: p.team, slot: p.slot }, players, pick_secs: DRAFT_MS / 1000, tt: room.tt, tok: p.tok });
     }
     this.sendPicks(room);
   }
@@ -390,6 +401,34 @@ export class ClashHall {
     }
   }
 
+  // ───── 재접속 (12/24) — 끊긴 사람이 같은 방·같은 칸으로 돌아옴. 놓친 묶음은 기록에서 다시 보내 줌
+  resume(c, m) {
+    if (c.state !== "new" || c.isParty) return;
+    const room = this.rooms.get(str(m.room, 16));
+    const idx = room ? room.players.findIndex((p) => p.team === m.team && p.slot === m.slot) : -1;
+    const old = idx >= 0 ? room.players[idx] : null;
+    if (!room || room.phase !== "game" || room.desynced || !old || old.gone || !old.tok || old.tok !== str(m.tok, 40)) {
+      c.send({ t: "rfail" });
+      return;
+    }
+    if (!old.held) { old.send = () => {}; old.room = null; old.gone = true; try { old.close(); } catch { /* 이미 닫힘 */ } }   // 아직 끊김을 모르는 옛 연결은 정리
+    for (const k of ["nick", "aid", "size", "mode", "rank", "ranked", "map", "version", "kind", "instincts", "runes", "tt", "pickKind", "team", "slot", "tok"]) c[k] = old[k];
+    c.state = "room"; c.room = room; c.done = false; c.ready = true; c.gone = false; c.held = false; c.bye = false; c.lock = true;
+    c.cmdWindow = 0; c.cmdCount = 0;
+    old.held = false; old.gone = true; old.room = null;
+    room.players[idx] = c;
+    const from = Math.max(0, Math.floor(Number(m.n)) || 0), to = room.turn;
+    const byN = new Map();
+    for (let i = room.log.length - 1; i >= 0 && room.log[i][0] >= from; i--) byN.set(room.log[i][0], room.log[i][1]);
+    c.send({ t: "resumed", turn: to });
+    for (let a = from; a < to; a += REPLAY_CHUNK) {
+      const b = Math.min(to, a + REPLAY_CHUNK), list = [];
+      for (let n = a; n < b; n++) if (byN.has(n)) list.push([n, byN.get(n)]);
+      c.send({ t: "R", a, b, c: list });
+    }
+    if (from >= to) c.send({ t: "R", a: to, b: to, c: [] });
+  }
+
   hash(c, m) {
     const room = c.room;
     if (!room || room.phase !== "game" || room.desynced) return;
@@ -398,7 +437,7 @@ export class ClashHall {
     let rec = room.hashes.get(n);
     if (!rec) { rec = new Map(); room.hashes.set(n, rec); }
     rec.set(c, str(m.h, 16));
-    const live = room.players.filter((p) => !p.gone);
+    const live = room.players.filter((p) => !p.gone && !p.held);
     if (rec.size >= live.length) {
       const vals = new Set(rec.values());
       if (vals.size > 1) {
@@ -690,8 +729,14 @@ export class ClashHall {
         while (now >= room.nextTurn && sent < 4) {
           const cmds = room.cmds; room.cmds = [];
           const msg = cmds.length ? { t: "T", n: room.turn, c: cmds } : { t: "T", n: room.turn };
+          if (cmds.length) room.log.push([room.turn, cmds]);
           room.turn++; room.nextTurn += room.turnMs; sent++;
-          for (const p of room.players) if (!p.gone) p.send(msg);
+          for (const p of room.players) if (!p.gone && !p.held) p.send(msg);
+        }
+      }
+      if (room.phase === "game") {                                   // 자리를 비워 둔 시간이 지나면 AI 가 이어받음
+        for (const p of room.players) {
+          if (p.held && now >= p.heldEnd) { p.held = false; p.gone = true; p.room = null; room.cmds.push([p.team, p.slot, ["left"]]); }
         }
       }
       if (room.players.every((p) => p.gone)) this.rooms.delete(room.id);
