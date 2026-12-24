@@ -234,12 +234,24 @@ export class BrawlHall extends DurableObject {
       const units = botUnits(R, tmpl, scale);
       players.push({ name: names[i % names.length], human: false, units, power: units.reduce((a, u) => a + u.rating, 0) });
     }
-    const stub = this.env.BRAWL.get(this.env.BRAWL.idFromName("room:" + id));
-    await stub.fetch(new Request("https://internal/internal/brawl/init", { method: "POST", body: JSON.stringify({ id, seed, players, test, parties }) }));
+    // 12/24 한국 서버가 켜져 있고 비밀키(RELAY_KEY)가 맞춰져 있으면 전투방을 그쪽에서 연다 (실패하면 예전처럼 Cloudflare 방)
+    let host = null;
+    const relay = String(this.env.CLASH_RELAY || "").replace(/\/$/, "");
+    if (relay && this.env.RELAY_KEY && /^https:\/\/[a-z0-9.-]+$/i.test(relay)) {
+      try {
+        const rr = await fetch(relay + "/internal/brawl/init", { method: "POST", headers: { "content-type": "application/json", "x-relay-key": this.env.RELAY_KEY },
+          body: JSON.stringify({ id, seed, players, test, parties }), signal: AbortSignal.timeout(2500) });
+        if (rr.ok) host = relay.replace("https://", "wss://") + "/api/brawl/";
+      } catch (e) { host = null; }
+    }
+    if (!host) {
+      const stub = this.env.BRAWL.get(this.env.BRAWL.idFromName("room:" + id));
+      await stub.fetch(new Request("https://internal/internal/brawl/init", { method: "POST", body: JSON.stringify({ id, seed, players, test, parties }) }));
+    }
     for (const h of humans) {
       h.matched = true;
       const pl = players.find(x => x.aid === h.aid);
-      send(h.ws, { t: "match", room: id, tok: pl.tok, humans: humans.length });
+      send(h.ws, { t: "match", room: id, tok: pl.tok, humans: humans.length, ...(host ? { host } : {}) });
       try { h.ws.close(1000); } catch (e) { /* */ }
     }
     this.lobbyCast();

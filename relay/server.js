@@ -5,6 +5,7 @@
 //  · 설정(환경 변수): PORT(기본 8787) · HOST(기본 127.0.0.1 — 앞에 Caddy 가 TLS 를 붙여요) · ACCOUNTS_URL(계정 서버 주소) · RELAY_KEY
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import { register } from "node:module";
 import { ClashHall, TICK_MS } from "../src/clash_hall.js";
 
 const PORT = +process.env.PORT || 8787;
@@ -12,6 +13,12 @@ const HOST = process.env.HOST || "127.0.0.1";
 const ACCOUNTS_URL = (process.env.ACCOUNTS_URL || "https://dinori-releases.detaileddescription.workers.dev").replace(/\/$/, "");
 const RELAY_KEY = process.env.RELAY_KEY || "";
 const started = Date.now();
+
+// 12/24 대난투극 전투방 — src/brawl.js 가 .json 을 import 속성 없이 불러서 Node 에서는 변환 훅이 필요해요
+register("./json-hook.mjs", import.meta.url);
+const { BrawlRooms } = await import("./brawl_room.js");
+const brawl = new BrawlRooms({ cfBase: ACCOUNTS_URL, relayKey: RELAY_KEY });
+setInterval(() => brawl.sweep(), 60_000);
 
 const hall = new ClashHall();
 setInterval(() => { try { hall.tick(); } catch (e) { console.error("tick 오류", e); } }, Math.min(TICK_MS, 10));
@@ -30,7 +37,7 @@ const server = http.createServer(async (req, res) => {
   const path = new URL(req.url, "http://x").pathname;
   if (path === "/health") {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-    return res.end(JSON.stringify({ ok: true, up: Math.round((Date.now() - started) / 1000), clients: hall.clients.size, ...hall.stats?.() }));
+    return res.end(JSON.stringify({ ok: true, up: Math.round((Date.now() - started) / 1000), clients: hall.clients.size, ...hall.stats?.(), brawl: RELAY_KEY ? brawl.count : null }));
   }
   if (path === "/internal/party/check" && req.method === "POST") {
     if (RELAY_KEY && req.headers["x-relay-key"] !== RELAY_KEY) { res.writeHead(403); return res.end("{}"); }
@@ -40,13 +47,35 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify(hall.partyInfo(b.code, b.pass)));
   }
+  if (path === "/internal/brawl/init" && req.method === "POST") {                       // Cloudflare 로비가 «이 방을 한국 서버에서 열어 줘» 라고 부름
+    if (!RELAY_KEY || req.headers["x-relay-key"] !== RELAY_KEY) { res.writeHead(403); return res.end("{}"); }
+    let body = "";
+    for await (const ch of req) { body += ch; if (body.length > 262144) { res.writeHead(413); return res.end("{}"); } }
+    try {
+      brawl.init(JSON.parse(body));
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end('{"ok":true}');
+    } catch (e) {
+      console.error("대난투극 방 만들기 실패", e.message);
+      res.writeHead(400, { "content-type": "application/json" });
+      return res.end('{"ok":false}');
+    }
+  }
   res.writeHead(426, { "content-type": "text/plain; charset=utf-8" });
   res.end("websocket 으로 접속하세요");
 });
 
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8192 });
+const bwss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4096 });
 server.on("upgrade", (req, socket, head) => {
   socket.setNoDelay(true);                                  // 작은 입력을 모아 보내느라 늦어지지 않게
+  const u = new URL(req.url, "http://x");
+  const bm = u.pathname.match(/^\/api\/brawl\/room\/([0-9a-f]{24})$/);
+  if (bm) {                                                 // 대난투극 전투방
+    const room = brawl.rooms.get(bm[1]);
+    if (!room) { socket.write("HTTP/1.1 404 Not Found\r\n\r\n"); return socket.destroy(); }
+    return bwss.handleUpgrade(req, socket, head, (ws) => brawl.join(ws, room, u.searchParams.get("tok") || ""));
+  }
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
 });
 

@@ -178,6 +178,11 @@ export default {
     }
     if (url.pathname.startsWith("/api/clash/"))                          // 대격돌 실유저 매칭 (로비·방 하나로 — 락스텝 중계)
       return env.CLASH_HALL.get(env.CLASH_HALL.idFromName("kr"), { locationHint: "apac" }).fetch(req);   // 한국 가까이 — 옛 "main" 방은 미국 쪽이라 입력이 0.2초씩 늦었음
+    const rb = url.pathname.match(/^\/api\/brawl\/relay\/(rank|reward)$/);        // 12/24 한국 서버의 전투방이 판 결과를 알려 옴 (비밀키 필요)
+    if (rb && req.method === "POST") {
+      if (!env.RELAY_KEY || req.headers.get("x-relay-key") !== env.RELAY_KEY) return new Response("forbidden", { status: 403 });
+      return env.BRAWL.get(env.BRAWL.idFromName("lobby")).fetch(new Request("https://internal/internal/brawl/" + rb[1], { method: "POST", body: await req.text() }));
+    }
     if (url.pathname.startsWith("/api/brawl/")) {                        // 대난투극 온라인 (로비 하나 · 판마다 방 하나)
       const m = url.pathname.match(/^\/api\/brawl\/room\/([0-9a-f]{24})$/);
       const name = m ? "room:" + m[1] : "lobby";

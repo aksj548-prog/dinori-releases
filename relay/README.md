@@ -40,3 +40,10 @@ curl -fsSL https://raw.githubusercontent.com/aksj548-prog/dinori-releases/main/r
 - 같은 버전의 두 클라이언트가 **같은 서버**에 붙어야 매칭돼요. 이 때문에 한국 서버를 켜는 순간 이미 켜진 게임(안내를 이미 받은 게임)은 최대 10분간 예전 서버에 남아 있을 수 있어요.
 - 계정 토큰은 파티를 만들 때만 한국 서버로 가고, 서버는 그 즉시 계정 서버에 확인한 뒤 버려요(저장 안 함).
 - RELAY_KEY(선택): `/etc/dinori-clash.env` 에 정하면 대난투극 파티 확인 요청이 그 값을 가진 곳에서만 통과해요. Cloudflare 쪽에도 같은 이름의 비밀값을 넣어야 해서, 필요할 때만 쓰세요.
+
+## 대난투극 전투방도 한국 서버에서 (12/24)
+- 로비(사람 모으기) · 랭킹 · 보상 기록은 계속 Cloudflare 가 맡고, **전투방(0.1초마다 계산)만** 이 서버에서 열어요.
+- 켜는 법: ① `/etc/dinori-clash.env` 에 `RELAY_KEY=아무-긴-문자열` 을 넣고 `sudo systemctl restart dinori-clash`
+  ② Cloudflare Worker 의 비밀값 `RELAY_KEY` 에 **같은 값**을 넣고 다시 올리기. (둘 중 하나라도 비어 있으면 예전처럼 Cloudflare 방을 써요)
+- 한국 서버가 방을 못 열면(꺼짐 · 2.5초 안에 답이 없음) 그 판만 자동으로 Cloudflare 방으로 열려요.
+- 상태: `curl -s http://127.0.0.1:8787/health` 의 `brawl` 이 지금 열린 전투방 수(RELAY_KEY 없으면 null).
