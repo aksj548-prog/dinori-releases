@@ -16,7 +16,7 @@ export const TICK_MS = 10;                 // 서버 시계 간격 (0.033초 묶
 const STEP_MS = 1000 / 120;                // 클라이언트 판 계산 한 스텝
 const TT_OK = new Set([4, 6]);
 export const DRAFT_MS = 30000;
-export const HOLD_MS = 75000;             // 12/24 판 도중 연결이 끊긴 사람의 자리를 이만큼 비워 둠 — 그 안에 돌아오면 같은 판으로 이어짐 (넘으면 AI 가 이어받음)
+export const HOLD_MS = 80000;             // 12/24 판 도중 연결이 끊긴 사람의 자리를 이만큼 비워 둠 — 그 안에 돌아오면 같은 판으로 이어짐 (넘으면 AI 가 이어받음)
 const REPLAY_CHUNK = 1200;                 // 돌아온 사람에게 놓친 묶음을 나눠 보내는 크기
 export const READY_MS = 15000;
 const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
@@ -138,6 +138,7 @@ export class ClashHall {
     if (room.phase === "game" && c.tok && !c.done && !c.bye && !c.gone && !room.desynced) {
       c.held = true; c.heldEnd = this.now() + HOLD_MS;     // 12/24 끊겨도 판은 계속 — 자리는 잠시 비워 둠 (돌아오면 resume)
       c.send = () => {};
+      room.cmds.push([c.team, c.slot, ["away"]]);          // 12/25 돌아올 때까지 그 공룡은 AI 가 대신 조종 (모든 클라이언트가 같은 순서로 받음)
       return;
     }
     c.room = null;
@@ -426,6 +427,7 @@ export class ClashHall {
     const from = Math.max(0, Math.floor(Number(m.n)) || 0), to = room.turn;
     const byN = new Map();
     for (let i = room.log.length - 1; i >= 0 && room.log[i][0] >= from; i--) byN.set(room.log[i][0], room.log[i][1]);
+    room.cmds.push([c.team, c.slot, ["back"]]);            // 12/25 AI 가 조종하던 공룡을 되돌려 받음 (놓친 묶음 뒤 다음 묶음에 실림)
     c.send({ t: "resumed", turn: to });
     for (let a = from; a < to; a += REPLAY_CHUNK) {
       const b = Math.min(to, a + REPLAY_CHUNK), list = [];
