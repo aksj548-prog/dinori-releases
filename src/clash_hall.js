@@ -23,7 +23,7 @@ const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
 const RANKED_MAX_WAIT = 300000;                                // 랭크는 AI 로 채우지 않으니 상대가 없으면 5분 뒤 접고 알려 줌
 const MODES = ["deathmatch", "killrace", "aos"];
 const SIZES = [1, 3, 5];
-const OPS = new Set(["kd", "ku", "aim", "click", "cancel", "clr", "buy", "sell", "up"]);
+const OPS = new Set(["kd", "ku", "aim", "click", "cancel", "clr", "buy", "sell", "up", "chat"]);
 const MAX_CMDS_PER_SEC = 240;
 const MAX_ROOMS = 400;
 const PARTY_MAX = 5, MAX_PARTIES = 3000;
@@ -397,6 +397,12 @@ export class ClashHall {
     for (const cmd of m.c.slice(0, 40)) {
       if (!Array.isArray(cmd) || cmd.length > 4 || typeof cmd[0] !== "string" || !OPS.has(cmd[0])) continue;
       if (++c.cmdCount > MAX_CMDS_PER_SEC) return;
+      if (cmd[0] === "chat") {            // 12/25 판 안 채팅 — 글자만 · 80자 · 0.5초에 한 번 (모두에게 그대로 전달되는 명령이라 서버가 한 번 걸러 줌)
+        if (typeof cmd[1] !== "string" || t < (c.nextRoomChat || 0)) continue;
+        c.nextRoomChat = t + 500;
+        room.cmds.push([c.team, c.slot, ["chat", cmd[1].slice(0, 80), cmd[2] ? 1 : 0]]);
+        continue;
+      }
       room.cmds.push([c.team, c.slot, cmd]);
     }
   }
