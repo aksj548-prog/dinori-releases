@@ -638,3 +638,13 @@ h2 {letter-spacing:-.02em}
   .tour-row.flip .tour-shot {order:0}
   .gallery {grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+
+/* 새로 열린 콘텐츠 */
+.news-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.news-card{display:flex;flex-direction:column;background:var(--surface);border:2px solid var(--line);box-shadow:3px 4px 0 var(--shadow);padding:18px}
+.news-card h3{font-size:21px;margin:8px 0 6px}
+.news-card p{margin:0 0 10px;font-size:14px;color:var(--muted)}
+.news-card .more{margin-top:auto;font-weight:800;font-size:14px;color:#a3561b;text-decoration:none}
+.news-tag{align-self:flex-start;background:var(--olive);color:var(--green);font-size:12px;font-weight:800;padding:2px 9px;border:1px solid var(--line)}
+.news-more{margin:16px 0 0;font-weight:700}
+@media (max-width:820px){.news-grid{grid-template-columns:1fr}}
