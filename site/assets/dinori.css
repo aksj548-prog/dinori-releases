@@ -60,7 +60,7 @@ h3 {font-size:19px;letter-spacing:-.025em}
 @keyframes bob {50% {transform:translateY(-3px)}}
 @keyframes bob-left {50% {transform:translateY(-4px) scaleX(-1)}}
 .plaza-band {background:var(--green);color:#fff5d7;border-block:3px solid var(--dark-green)}
-.plaza-inner {display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:16px;min-height:86px;padding-block:14px}
+.plaza-inner {display:grid;grid-template-columns:1fr auto;align-items:center;gap:16px;min-height:86px;padding-block:14px}
 .plaza-inner img {object-fit:contain}
 .plaza-inner strong,.daily strong {font-family:var(--display);font-size:18px}
 .plaza-inner p {font-size:13px;color:#ebdbb1}
@@ -196,10 +196,10 @@ button,input,textarea,select {font:inherit;color:inherit}
 
 /* Shared document pages. Specificity also covers the generator's legacy styles. */
 body main.doc {
-  --doc-art:url(brachio_w1.png);--art-size:96px 84px;
+  --doc-art:none;--art-size:0 0;
   padding-block:30px 58px;
 }
-body main.doc:has(.dexbar) {--doc-art:url(raptor_w1.png);--art-size:86px 56px}
+body main.doc:has(.dexbar) {--doc-art:none;--art-size:0 0}
 body main.doc:has([id="summon"]) {--doc-art:url(camp-egg.png);--art-size:46px 52px}
 body main.doc>.crumb {margin-bottom:15px;color:var(--muted)}
 body main.doc>h1, .field-heading {
