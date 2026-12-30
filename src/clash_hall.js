@@ -21,7 +21,8 @@ const REPLAY_CHUNK = 1200;                 // 돌아온 사람에게 놓친 묶�
 export const READY_MS = 15000;
 const MAX_WAIT = { 1: 20000, 3: 25000, 5: 30000 };
 const RANKED_MAX_WAIT = 300000;                                // 랭크는 AI 로 채우지 않으니 상대가 없으면 5분 뒤 접고 알려 줌
-const MODES = ["deathmatch", "killrace", "aos"];
+const MODES = ["deathmatch", "killrace", "aos", "captain"];
+const RANKED_BAN = new Set(["captain"]);                       // 12/30 대장 지키기는 온라인 일반전(3:3 · 5:5)만 — 랭크 · 1:1 은 서버가 거절
 const SIZES = [1, 3, 5];
 const OPS = new Set(["kd", "ku", "aim", "click", "cancel", "clr", "buy", "sell", "up", "chat"]);
 const MAX_CMDS_PER_SEC = 240;
@@ -184,6 +185,8 @@ export class ClashHall {
     if (!SIZES.includes(size) || !MODES.includes(mode)) return this.fail(c, "지원하지 않는 방식이에요.");
     if (this.rooms.size >= MAX_ROOMS) return this.fail(c, "서버가 가득 찼어요. 잠시 뒤 다시 해 주세요.");
     const ranked = m.ranked === true;
+    if (ranked && RANKED_BAN.has(mode)) return this.fail(c, "이 방식은 랭크에서 열리지 않아요.");
+    if (mode === "captain" && size === 1) return this.fail(c, "대장 지키기는 3:3 · 5:5 에서만 열려요.");
     const rank = cardRank(m.rank);
     if (ranked && !rank) return this.fail(c, "랭크 정보를 확인해 주세요.");
     let party = null;
@@ -530,7 +533,8 @@ export class ClashHall {
     if (m.game === "brawl") return { game: "brawl", size: 5, mode: "brawl", map: "" };
     const size = Number(m.size), mode = str(m.mode, 16);
     if (m.game !== "clash" || ![3, 5].includes(size) || size < n || !MODES.includes(mode)) return null;
-    const map = mode === "aos" ? (size === 3 ? "canyon" : "rift") : (size === 3 ? "volcano" : "plain");
+    if (m.ranked === true && RANKED_BAN.has(mode)) return null;
+    const map = mode === "captain" ? "hill" : mode === "aos" ? (size === 3 ? "canyon" : "rift") : (size === 3 ? "volcano" : "plain");
     return { game: "clash", size, mode, map, ...(m.ranked === true ? {ranked: true} : {}) };
   }
 
@@ -653,6 +657,7 @@ export class ClashHall {
     if (game === "clash") {
       const size = Number(m.size), mode = str(m.mode, 16);
       if (![3, 5].includes(size) || !MODES.includes(mode)) return this.fail(c, "파티는 3:3 · 5:5 에서만 쓸 수 있어요.");
+      if (m.ranked === true && RANKED_BAN.has(mode)) return this.fail(c, "이 방식은 랭크에서 열리지 않아요.");
       if (n > size) return this.fail(c, `파티 인원(${n}명)이 ${size}:${size} 보다 많아요.`);
       go = { game, size, mode, map: str(m.map, 24), ...(m.ranked === true ? {ranked:true} : {}) };
     } else if (game === "brawl") {
