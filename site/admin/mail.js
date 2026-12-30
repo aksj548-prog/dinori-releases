@@ -120,7 +120,9 @@
     let page = 0;
     async function loadList() {
       const r = await api("GET", `/mail?page=${page}`); clear(list); if (!r.ok) return list.append(h("p", { class: "neg" }, r.error));
-      list.append(h("table", {}, h("thead", {}, h("tr", {}, ["번호", "받는 사람", "제목", "내용", "보낸 때", "받은 수", "보낸 사람", ""].map(x => h("th", {}, x)))),
+      // 새 계정마다 자동으로 나가는 환영 우편은 아래 목록에 안 섞여요 (계정마다 한 통씩 쌓이니까) — 수만 보여 줘요
+      if (r.welcome) list.append(h("p", { class: "sub small" }, `자동 환영 우편 (새 계정마다 1통 · ${r.welcome.on ? "켜짐" : "꺼짐"} · ${r.welcome.days}일 보관): 「${r.welcome.title}」 — 현재 계정 기준 ${num(r.welcome.sent)}통 발송 · ${num(r.welcome.claimed)}명 수령 · 구성: ${attachText(r.welcome.attach)}`));
+      list.append(h("table", {},h("thead", {}, h("tr", {}, ["번호", "받는 사람", "제목", "내용", "보낸 때", "받은 수", "보낸 사람", ""].map(x => h("th", {}, x)))),
         h("tbody", {}, r.rows.map(m => h("tr", {}, h("td", {}, m.id), h("td", { class: "mono small" }, m.to === "all" ? h("span", { class: "tag amber" }, `전체 (${num(r.accounts)}개 계정)`) : m.to),
           h("td", {}, m.deleted ? h("span", { class: "tag red" }, "회수") : null, m.title), h("td", { class: "wrap small" }, attachText(m.attach)),
           h("td", { class: "small" }, when(m.created)), h("td", {}, num(m.claims)), h("td", {}, m.by, h("span", { class: "sub small" }, ` (${m.memo || ""})`)),

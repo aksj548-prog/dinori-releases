@@ -4,7 +4,7 @@
 // · 저장: /api/acct/save (게임이 zlib+base64 로 압축한 세이브) — 계정마다 최신 1개 + 직전 1개
 import { DurableObject } from "cloudflare:workers";
 import { opsInit, opsFetch, suspendedInfo, isBlocked, COIN_CAP, audit } from "./ops.js";
-import { mailInit, mailOps, mailUserExtra, mailAcct } from "./mail.js";   // 운영자 도구 (로그인 · 권한 · 감사 · 유저 조회 · 지급 · 제재)
+import { mailInit, mailOps, mailUserExtra, mailAcct, mailWelcome } from "./mail.js";   // 운영자 도구 (로그인 · 권한 · 감사 · 유저 조회 · 지급 · 제재)
 import { tradeInit, tradeAcct, tradeOps, tradeErase } from "./trade.js";   // 교역소 (경매)
 
 const json = (d, s = 200) => new Response(JSON.stringify(d), {
@@ -163,12 +163,13 @@ export class Accounts extends DurableObject {
         const provider = String(body.provider || "");
         const id = this.sql.exec("SELECT pid FROM ident WHERE aid=? AND provider=?", a.aid, provider).toArray()[0];
         if (id) {
-          const code = await this.onceCode("free", provider, id.pid);
+          const [code, wcode] = await Promise.all([this.onceCode("free", provider, id.pid), this.onceCode("welcome", provider, id.pid)]);
           this.assertActive(a.aid);
           if (this.sql.exec("SELECT COUNT(*) n FROM ident WHERE aid=?", a.aid).one().n <= 1)
             return json({error:"마지막 연동은 해제할 수 없어요"}, 400);
           if (this.sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + a.aid).toArray().length)
             this.sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", code);
+          this.sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", wcode);      // 끊은 로그인으로 새 계정을 만들어도 환영 우편은 안 나가요
           this.sql.exec("DELETE FROM ident WHERE aid=? AND provider=?", a.aid, provider);
         }
         return this.me(a);
@@ -221,14 +222,29 @@ export class Accounts extends DurableObject {
     return !!this.sql.exec("SELECT 1 FROM once_codes WHERE code=?", code).toArray().length;
   }
 
+  // 새 계정 환영 우편 — 우편과 «이 로그인은 받았음» 코드가 함께 들어가거나 함께 빠져요.
+  // 같은 로그인으로 탈퇴 뒤 다시 가입했거나 그 사이에 로그인을 끊은 적이 있으면(eraseAccount · unlink 가 코드를 남김) 안 보내요.
+  // 어디서 막혀도 가입은 그대로 계속돼요.
+  welcome(aid, wcode, now) {
+    try {
+      this.storage.transactionSync(() => {
+        if (this.used(wcode)) return;
+        if (mailWelcome(this, aid, now)) this.sql.exec("INSERT OR IGNORE INTO once_codes VALUES(?)", wcode);
+      });
+    } catch (e) { /* 환영 우편이 안 나가도 로그인은 계속 */ }
+  }
+
   async eraseAccount(aid) {
     if (this.deleting.has(aid)) throw new Error("계정 삭제 처리 중이에요");
     this.deleting.add(aid);
     const sql = this.sql;
     try {
       const codes = [];
+      const idents = sql.exec("SELECT provider,pid FROM ident WHERE aid=?", aid).toArray();
+      for (const id of idents)                                                 // 환영 우편은 로그인마다 한 번 — 이 계정이 환영 우편을 받았든 아니든(전부터 있던 계정 포함) 지운 뒤 다시 가입해도 안 나가요
+        codes.push(await this.onceCode("welcome", id.provider, id.pid));
       if (sql.exec("SELECT 1 FROM wlog WHERE ref=?", "free_summon:" + aid).toArray().length) {
-        for (const id of sql.exec("SELECT provider,pid FROM ident WHERE aid=?", aid).toArray())
+        for (const id of idents)
           codes.push(await this.onceCode("free", id.provider, id.pid));
       }
       // 스토어 consume 재시도 시 같은 구매 건의 재지급도 방지.
@@ -338,7 +354,7 @@ export class Accounts extends DurableObject {
 
   async finish(prov, pid, pname, ss, s) {
     const token = rid(32);
-    const [hash, code] = await Promise.all([sha256(token), this.onceCode("free", prov, String(pid))]);
+    const [hash, code, wcode] = await Promise.all([sha256(token), this.onceCode("free", prov, String(pid)), this.onceCode("welcome", prov, String(pid))]);
     if (!ss || !this.sql.exec("SELECT 1 FROM sess WHERE s=? AND result IS NULL", s).toArray().length)
       return page("로그인 만료", "게임에서 다시 로그인해 주세요.", false);
     if (isBlocked(this, prov, pid)) return page("이용할 수 없어요", "이 로그인으로는 다이노리 계정을 만들거나 연결할 수 없어요. 문의가 필요하면 홈페이지 커뮤니티에 남겨 주세요.", false);
@@ -357,6 +373,7 @@ export class Accounts extends DurableObject {
       aid = rid(8);
       this.sql.exec("INSERT INTO acct(aid,tokhash,name,created,seen) VALUES(?,?,?,?,?)", aid, "", pname, now, now);
       this.sql.exec("INSERT INTO ident(provider,pid,aid,name,created) VALUES(?,?,?,?,?)", prov, pid, aid, pname, now);
+      this.welcome(aid, wcode, now);                   // 새 계정 환영 우편 (여기서만 · 실패해도 가입은 계속)
     }
     if (this.used(code))
       this.sql.exec("INSERT OR IGNORE INTO wlog(ref,aid,coin,delta,reason,created) VALUES(?,?,?,?,?,?)",

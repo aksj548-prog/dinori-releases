@@ -8,6 +8,27 @@ import { audit, json, clean } from "./ops.js";
 const SPECIES = new Map(DATA.species.map(s => [s.id, s]));
 const POOL = DATA.pool, GRADES = DATA.grades;
 const DAY = 86400e3;
+
+// ───────────── 신규 계정 환영 우편 (자동) ─────────────
+//  계정이 처음 만들어질 때(첫 스팀 · 구글 · 네이버 로그인) 한 통만 나가요. 값을 바꾸려면 여기만 고치고 다시 올리면 돼요.
+//  · 이미 나간 우편은 그대로예요 (우편마다 그때의 내용이 들어 있음) · 이미 있는 계정에는 안 나가요
+//  · 같은 로그인으로 탈퇴 뒤 다시 가입해도 안 나가요 (once_codes 의 "welcome" 코드 — accounts.js)
+//  · 운영자 «보낸 우편» 목록에는 안 섞이고, 대신 보낸 수 · 받은 수만 따로 보여요 (by = WELCOME_BY)
+//  · 첨부는 총관리자 한도 안이어야 해요 (checkAttach 로 시험해 둠)
+export const WELCOME_BY = "시스템";     // 운영자 아이디는 영문 소문자 · 숫자 · _ 만 쓸 수 있어서 겹칠 수 없어요
+export const WELCOME = {
+  on: true,                              // false 로 바꾸고 다시 올리면 새 가입자에게 안 나가요
+  days: 30,                              // 계정을 만든 날부터 보관
+  title: "다이노리 연구 캠프에 오신 걸 환영해요!",
+  body: "환영합니다, 새 연구원님! 첫 알과 먹이를 준비했어요. 바탕화면에서 알이 부화하는 모습을 느긋하게 구경해 보세요. 키보드와 마우스를 쓸수록 알이 따뜻해져요. 혼자 만드는 게임이라 부족한 점이 많아요. 불편한 점은 홈페이지 커뮤니티에 남겨 주세요. 즐거운 연구 되세요!",
+  memo: "신규 계정 환영 우편 (자동)",
+  attach: {
+    coins: { crystal: 30, enh_stone: 10 },                                  // 서버 지갑으로 바로 들어가요
+    items: { ammo: 50000, meat: 30, fern: 30, amber: 20 },                  // 암모나이트 · 고기 · 고사리 · 호박
+    eggs: [{ kind: "sp_pentaceratops" }],                                    // 시트린 펜타케라톱스 알 1개
+  },
+};
+
 // 운영자 · 총관리자가 한 번에 붙일 수 있는 개수
 const LIMIT = { operator: { dinos: 3, eggs: 3, fossils: 6 }, owner: { dinos: 10, eggs: 10, fossils: 20 } };
 
@@ -86,14 +107,31 @@ export function checkAttach(raw, role, toAll, ctx, caps) {
 
 const countAccts = A => A.sql.exec("SELECT COUNT(*) n FROM acct").one().n;
 
+/** 새 계정에 환영 우편 한 통 — 넣었으면 true. 이 계정에 이미 있으면(by 로 알아봄) 또 안 넣어요.
+ *  부르는 쪽(accounts.js)이 «받았음» 코드와 함께 한 transaction 으로 묶어요 */
+export function mailWelcome(A, aid, now) {
+  if (!WELCOME.on) return false;
+  const r = A.sql.exec(
+    "INSERT INTO mail(aid,title,body,attach,created,expires,by,memo) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM mail WHERE aid=? AND by=?)",
+    aid, WELCOME.title, WELCOME.body, JSON.stringify(WELCOME.attach), now, now + WELCOME.days * DAY, WELCOME_BY, WELCOME.memo, aid, WELCOME_BY);
+  return r.rowsWritten > 0;
+}
+/** 운영자 화면용 — 자동 환영 우편이 지금 계정 기준으로 몇 통 나갔고 몇 명이 받았는지 */
+const welcomeStats = A => ({
+  on: !!WELCOME.on, days: WELCOME.days, title: WELCOME.title, attach: WELCOME.attach,
+  sent: A.sql.exec("SELECT COUNT(*) n FROM mail WHERE by=?", WELCOME_BY).one().n,
+  claimed: A.sql.exec("SELECT COUNT(*) n FROM mail_claim c JOIN mail m ON m.id=c.mid WHERE m.by=?", WELCOME_BY).one().n,
+});
+
 // ───────────── 운영자 쪽 ─────────────
 export async function mailOps(A, S, p, req, body, q, need, deny, ip, ctx, caps) {
   if (p === "/data") return need("viewer") ? new Response(JSON.stringify(DATA), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } }) : deny();
   if (p === "/mail" && req.method === "GET") {
     const page = Math.max(0, +q.get("page") || 0), per = 30;
+    // 자동 환영 우편은 계정마다 한 통씩 쌓여서 목록을 덮어 버려요 — 목록(쪽 나누기 포함)에서는 SQL 로 빼고 수만 따로 알려요
     const rows = A.sql.exec(`SELECT m.id, m.aid, m.title, m.body, m.attach, m.created, m.expires, m.by, m.deleted, m.memo,
-        (SELECT COUNT(*) FROM mail_claim c WHERE c.mid=m.id) claims FROM mail m ORDER BY m.id DESC LIMIT ${per + 1} OFFSET ${page * per}`).toArray();
-    return json({ rows: rows.slice(0, per).map(r => ({ ...r, to: r.aid || "all", attach: JSON.parse(r.attach || "{}") })), page, more: rows.length > per, accounts: countAccts(A) });
+        (SELECT COUNT(*) FROM mail_claim c WHERE c.mid=m.id) claims FROM mail m WHERE COALESCE(m.by,'')!=? ORDER BY m.id DESC LIMIT ${per + 1} OFFSET ${page * per}`, WELCOME_BY).toArray();
+    return json({ rows: rows.slice(0, per).map(r => ({ ...r, to: r.aid || "all", attach: JSON.parse(r.attach || "{}") })), page, more: rows.length > per, accounts: countAccts(A), welcome: welcomeStats(A) });
   }
   if (p === "/mail/preview" && req.method === "POST") {
     const to = clean(body.to, 64);
